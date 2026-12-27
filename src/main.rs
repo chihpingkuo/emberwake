@@ -1,3 +1,4 @@
+mod chart;
 mod kapok;
 
 use std::sync::{Arc, Mutex};
@@ -13,10 +14,20 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::chart::{RoastProfilePlot, RoastSample, format_roast_time};
 use crate::kapok::{
     BAUD_RATE, DEFAULT_PORT_NAME, KapokChannel, KapokSerialReader, KapokSnapshot, POLL_INTERVAL,
     TemperatureSource,
 };
+
+/// Returns the consistent theme accent color for a thermocouple channel across cards and chart.
+pub(crate) fn channel_accent(channel: KapokChannel, cx: &App) -> Hsla {
+    match channel {
+        KapokChannel::Et => cx.theme().chart_1,
+        KapokChannel::Bt => cx.theme().chart_2,
+        KapokChannel::Inlet => cx.theme().chart_3,
+    }
+}
 
 /// Formats a single channel temperature reading for display.
 pub(crate) fn format_temperature(reading: Option<&Result<f64, String>>) -> String {
@@ -42,6 +53,7 @@ struct Emberwake {
     session_id: u64,
     sample_count: u64,
     latest: Option<KapokSnapshot>,
+    samples: Vec<RoastSample>,
     source: Arc<Mutex<Box<dyn TemperatureSource>>>,
     poll_task: Option<Task<()>>,
 }
@@ -57,6 +69,7 @@ impl Emberwake {
             session_id: 0,
             sample_count: 0,
             latest: None,
+            samples: Vec::new(),
             source: Arc::new(Mutex::new(source)),
             poll_task: None,
         }
@@ -74,6 +87,7 @@ impl Emberwake {
         self.recording = true;
         self.session_id = self.session_id.wrapping_add(1);
         self.sample_count = 0;
+        self.samples.clear();
 
         let session = self.session_id;
         let source = Arc::clone(&self.source);
@@ -142,23 +156,19 @@ impl Emberwake {
     }
 
     fn apply_snapshot(&mut self, snapshot: KapokSnapshot) {
+        let elapsed_secs = self.sample_count as f64 * POLL_INTERVAL.as_secs_f64();
         self.sample_count = self.sample_count.saturating_add(1);
         println!(
-            "Sample #{}: ET={}, BT={}, Inlet={}",
+            "Sample #{} ({}): ET={}, BT={}, Inlet={}",
             self.sample_count,
+            format_roast_time(elapsed_secs),
             format_temperature(Some(&snapshot.et)),
             format_temperature(Some(&snapshot.bt)),
             format_temperature(Some(&snapshot.inlet)),
         );
+        self.samples
+            .push(RoastSample::from_snapshot(elapsed_secs, &snapshot));
         self.latest = Some(snapshot);
-    }
-
-    fn channel_accent(&self, channel: KapokChannel, cx: &App) -> Hsla {
-        match channel {
-            KapokChannel::Et => cx.theme().chart_1,
-            KapokChannel::Bt => cx.theme().chart_2,
-            KapokChannel::Inlet => cx.theme().chart_3,
-        }
     }
 
     fn render_channel_card(&self, channel: KapokChannel, cx: &App) -> impl IntoElement {
@@ -166,13 +176,14 @@ impl Emberwake {
         let temp_text = format_temperature(reading);
         let subtitle_text = format_channel_subtitle(channel, reading);
         let is_err = matches!(reading, Some(Err(_)));
-        let accent = self.channel_accent(channel, cx);
+        let accent = channel_accent(channel, cx);
         let idx = channel.slave_id() as usize;
 
         v_flex()
             .id(("channel-card", idx))
             .test_support()
-            .min_w(px(124.))
+            .flex_1()
+            .min_w(px(120.))
             .px_3()
             .py_2()
             .gap_1()
@@ -242,6 +253,7 @@ impl Emberwake {
         v_flex()
             .id("top-right-readings")
             .test_support()
+            .w_full()
             .p_3()
             .gap_2()
             .rounded(cx.theme().radius)
@@ -264,14 +276,170 @@ impl Emberwake {
             )
             .child(
                 h_flex()
+                    .w_full()
                     .gap_2p5()
                     .children(KapokChannel::ALL.map(|ch| self.render_channel_card(ch, cx))),
             )
     }
-}
 
-impl Render for Emberwake {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_chart_legend_item(&self, channel: KapokChannel, cx: &App) -> impl IntoElement {
+        let idx = channel.slave_id() as usize;
+        h_flex()
+            .id(("chart-legend", idx))
+            .test_support()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .size(px(8.))
+                    .rounded(px(99.))
+                    .bg(channel_accent(channel, cx)),
+            )
+            .child(
+                Label::new(channel.label())
+                    .id(("chart-legend-label", idx))
+                    .text_xs()
+                    .font_medium()
+                    .text_color(cx.theme().muted_foreground),
+            )
+    }
+
+    fn render_roast_profile_chart(&self, cx: &App) -> impl IntoElement {
+        let latest_elapsed = self.samples.last().map_or(0.0, |s| s.elapsed_secs);
+        let sample_len = self.samples.len();
+        let summary_text = if sample_len == 0 {
+            "00:00 · 0 samples".to_string()
+        } else if sample_len == 1 {
+            format!("{} · 1 sample", format_roast_time(latest_elapsed))
+        } else {
+            format!(
+                "{} · {} samples",
+                format_roast_time(latest_elapsed),
+                sample_len
+            )
+        };
+        let a11y_label = format!(
+            "Roast profile chart: Roast Time on x-axis, Temperature in °C on y-axis ({sample_len} samples)"
+        );
+        let has_plotted_points = self.samples.iter().any(RoastSample::has_any_reading);
+        let empty_hint = if self.samples.is_empty() {
+            Some("No roast data yet — click Start Roast to plot temperatures")
+        } else if !has_plotted_points {
+            Some("Waiting for valid temperature readings...")
+        } else {
+            None
+        };
+
+        v_flex()
+            .id("roast-chart-panel")
+            .test_support()
+            .flex_1()
+            .h_full()
+            .min_w(px(300.))
+            .p_4()
+            .gap_3()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().group_box)
+            // Top chart header: chart label on top + channel legend
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Label::new("Roast Profile")
+                            .id("roast-chart-label")
+                            .text_base()
+                            .font_semibold(),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .children(
+                                KapokChannel::ALL
+                                    .map(|ch| self.render_chart_legend_item(ch, cx)),
+                            ),
+                    ),
+            )
+            // Inner plot frame with Y-axis title, interactive plot canvas, and X-axis title
+            .child(
+                v_flex()
+                    .flex_1()
+                    .w_full()
+                    .p_3()
+                    .gap_1p5()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Label::new("Temperature (°C)")
+                                    .id("roast-chart-y-label")
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                Label::new(summary_text)
+                                    .id("roast-chart-summary")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("roast-chart-canvas")
+                            .test_support()
+                            .role(Role::Image)
+                            .aria_label(a11y_label)
+                            .flex_1()
+                            .w_full()
+                            .min_h(px(180.))
+                            .relative()
+                            .child(RoastProfilePlot::new(self.samples.clone()))
+                            .when_some(empty_hint, |this, hint| {
+                                this.child(
+                                    h_flex()
+                                        .size_full()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .items_center()
+                                        .justify_center()
+                                        .px_6()
+                                        .child(
+                                            Label::new(hint)
+                                                .id("roast-chart-empty")
+                                                .text_xs()
+                                                .text_center()
+                                                .text_color(cx.theme().muted_foreground),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex().w_full().justify_center().child(
+                            Label::new("Roast Time (MM:SS)")
+                                .id("roast-chart-x-label")
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                    ),
+            )
+    }
+
+    fn render_right_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let status = if self.recording {
             "Recording roast profile..."
         } else {
@@ -309,56 +477,73 @@ impl Render for Emberwake {
             .and_then(|snap| snap.port_error.clone());
 
         v_flex()
+            .id("roast-controls")
+            .test_support()
+            .flex_1()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .px_4()
+            .pb_8()
+            .child(
+                Label::new(status)
+                    .id("roast-status")
+                    .w_full()
+                    .text_center()
+                    .text_xl()
+                    .font_semibold(),
+            )
+            .child(
+                Label::new(subtitle)
+                    .id("roast-subtitle")
+                    .w_full()
+                    .text_center()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .when_some(port_error, |this, err| {
+                this.child(
+                    Label::new(err)
+                        .id("port-error")
+                        .w_full()
+                        .text_center()
+                        .text_xs()
+                        .text_color(cx.theme().danger),
+                )
+            })
+            .child(
+                Button::new("toggle-roast")
+                    .with_variant(variant)
+                    .label(action)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_roast(cx);
+                    })),
+            )
+    }
+}
+
+impl Render for Emberwake {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
             .size_full()
+            .p_4()
+            .gap_4()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            // Top bar pinning the 3 temperature readings to the top-right corner of the app
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .items_start()
-                    .p_4()
-                    .child(self.render_top_right_temperatures(cx)),
-            )
-            // Main roast control section
+            // Left panel: Roast Profile Chart (label on top, X = Roast Time, Y = Temperature)
+            .child(self.render_roast_profile_chart(cx))
+            // Right column: Top-right live readings + right-side roast status text and button
             .child(
                 v_flex()
-                    .flex_1()
-                    .w_full()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .px_6()
-                    .pb_12()
-                    .child(
-                        Label::new(status)
-                            .id("roast-status")
-                            .text_xl()
-                            .font_semibold(),
-                    )
-                    .child(
-                        Label::new(subtitle)
-                            .id("roast-subtitle")
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .when_some(port_error, |this, err| {
-                        this.child(
-                            Label::new(err)
-                                .id("port-error")
-                                .text_xs()
-                                .text_color(cx.theme().danger),
-                        )
-                    })
-                    .child(
-                        Button::new("toggle-roast")
-                            .with_variant(variant)
-                            .label(action)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_roast(cx);
-                            })),
-                    ),
+                    .id("roast-right-panel")
+                    .test_support()
+                    .w(px(424.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .gap_4()
+                    .child(self.render_top_right_temperatures(cx))
+                    .child(self.render_right_controls(cx)),
             )
     }
 }
@@ -382,9 +567,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{Emberwake, format_channel_subtitle, format_temperature};
+    use crate::chart::RoastSample;
     use crate::kapok::{KapokChannel, KapokSnapshot, POLL_INTERVAL, TemperatureSource};
     use gpui_kit::base::Root;
-    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{AppContext as _, Entity, Size, TestAppContext, WindowHandle, px, size};
     use std::collections::VecDeque;
     use std::sync::{
@@ -488,7 +674,7 @@ mod tests {
 
         let win_width = px(960.);
         let win_height = px(640.);
-        let (handle, _view) =
+        let (handle, view) =
             mount_test_window(cx, size(win_width, win_height), Box::new(scripted));
 
         // 1. Verify initial idle state and top-right geometric placement of the 3 readings.
@@ -561,6 +747,11 @@ mod tests {
                 window.find(("channel-value", 3usize)).value(),
                 Some("31.0 °C")
             );
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("00:00 · 1 sample")
+            );
+            assert!(window.try_find("roast-chart-empty").is_none());
         })
         .unwrap();
 
@@ -569,7 +760,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(reads.load(Ordering::SeqCst), 1);
 
-        // Completing the 3-second interval triggers poll #2 and updates top-right readings.
+        // Completing the 3-second interval triggers poll #2 and updates top-right readings + chart.
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
         assert_eq!(reads.load(Ordering::SeqCst), 2);
@@ -587,6 +778,10 @@ mod tests {
             assert_eq!(
                 window.find(("channel-value", 3usize)).value(),
                 Some("230.1 °C")
+            );
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("00:03 · 2 samples")
             );
         })
         .unwrap();
@@ -614,10 +809,42 @@ mod tests {
                 window.find(("channel-sub", 3usize)).value(),
                 Some("No sensor")
             );
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("00:06 · 3 samples")
+            );
         })
         .unwrap();
 
-        // 5. Clicking "Stop Roast" stops the 3-second polling loop and closes COM3.
+        // Verify recorded samples match elapsed roast times (0s, 3s, 6s) and temperatures.
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.samples,
+                vec![
+                    RoastSample {
+                        elapsed_secs: 0.0,
+                        et: Some(28.5),
+                        bt: Some(27.2),
+                        inlet: Some(31.0),
+                    },
+                    RoastSample {
+                        elapsed_secs: 3.0,
+                        et: Some(165.4),
+                        bt: Some(142.8),
+                        inlet: Some(230.1),
+                    },
+                    RoastSample {
+                        elapsed_secs: 6.0,
+                        et: Some(205.0),
+                        bt: Some(193.6),
+                        inlet: None,
+                    },
+                ]
+            );
+        });
+
+        // 5. Clicking "Stop Roast" stops the 3-second polling loop, closes COM3,
+        //    and preserves the recorded roast profile on the chart.
         cx.update_window(handle.into(), |_, window, cx| {
             window.click("toggle-roast", cx);
         })
@@ -628,5 +855,136 @@ mod tests {
         cx.executor().advance_clock(Duration::from_secs(9));
         cx.run_until_parked();
         assert_eq!(reads.load(Ordering::SeqCst), 3);
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.samples.len(), 3);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn places_roast_profile_chart_on_left_and_status_text_and_button_on_right(
+        cx: &mut TestAppContext,
+    ) {
+        let scripted = ScriptedSource {
+            snapshots: VecDeque::from([
+                KapokSnapshot {
+                    et: Ok(95.0),
+                    bt: Ok(88.0),
+                    inlet: Ok(140.0),
+                    port_error: None,
+                },
+                KapokSnapshot {
+                    et: Ok(175.0),
+                    bt: Ok(152.0),
+                    inlet: Ok(235.0),
+                    port_error: None,
+                },
+            ]),
+            reads: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let win_width = px(1080.);
+        let win_height = px(680.);
+        let (handle, _view) =
+            mount_test_window(cx, size(win_width, win_height), Box::new(scripted));
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            let chart_panel = window.find("roast-chart-panel");
+            let chart_label = window.find("roast-chart-label");
+            let chart_y_label = window.find("roast-chart-y-label");
+            let chart_x_label = window.find("roast-chart-x-label");
+            let chart_canvas = window.find("roast-chart-canvas");
+
+            let right_panel = window.find("roast-right-panel");
+            let controls = window.find("roast-controls");
+            let status = window.find("roast-status");
+            let subtitle = window.find("roast-subtitle");
+            let button = window.find("toggle-roast");
+
+            assert!(chart_panel.visible());
+            assert!(chart_canvas.visible());
+            assert!(controls.visible());
+            assert!(button.visible());
+
+            // 1. Chart sits on the left; status text and Start/Stop button sit on the right.
+            assert!(
+                chart_panel.bounds().center().x < win_width * 0.5,
+                "expected chart panel on the left half, got {:?}",
+                chart_panel.bounds()
+            );
+            assert!(
+                chart_panel.bounds().right() <= right_panel.bounds().left(),
+                "expected chart panel ({:?}) strictly left of right panel ({:?})",
+                chart_panel.bounds(),
+                right_panel.bounds()
+            );
+            assert!(
+                status.bounds().center().x > win_width * 0.5,
+                "expected status text on the right half, got {:?}",
+                status.bounds()
+            );
+            assert!(
+                subtitle.bounds().center().x > win_width * 0.5,
+                "expected subtitle text on the right half, got {:?}",
+                subtitle.bounds()
+            );
+            assert!(
+                button.bounds().center().x > win_width * 0.5,
+                "expected Start/Stop button on the right half, got {:?}",
+                button.bounds()
+            );
+
+            // 2. Chart has its title label on top, Temperature on Y-axis, and Roast Time on X-axis.
+            assert_eq!(chart_label.value(), Some("Roast Profile"));
+            assert_eq!(chart_y_label.value(), Some("Temperature (°C)"));
+            assert_eq!(chart_x_label.value(), Some("Roast Time (MM:SS)"));
+
+            assert!(
+                chart_label.bounds().bottom() <= chart_canvas.bounds().top(),
+                "expected chart title label ({:?}) above plot canvas ({:?})",
+                chart_label.bounds(),
+                chart_canvas.bounds()
+            );
+            assert!(
+                chart_y_label.bounds().bottom() <= chart_canvas.bounds().top(),
+                "expected Y-axis label ({:?}) above plot canvas ({:?})",
+                chart_y_label.bounds(),
+                chart_canvas.bounds()
+            );
+            assert!(
+                chart_x_label.bounds().top() >= chart_canvas.bounds().bottom(),
+                "expected X-axis label ({:?}) below plot canvas ({:?})",
+                chart_x_label.bounds(),
+                chart_canvas.bounds()
+            );
+
+            // Plot registers its accessible image node describing X = Roast Time and Y = Temperature.
+            let a11y_plot = window.find_by_label(
+                "Roast profile chart: Roast Time on x-axis, Temperature in °C on y-axis (0 samples)",
+            );
+            assert!(a11y_plot.visible());
+        })
+        .unwrap();
+
+        // Start recording, hover the live chart after 2 samples, and verify updated plot state.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("toggle-roast", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let a11y_plot = window.find_by_label(
+                "Roast profile chart: Roast Time on x-axis, Temperature in °C on y-axis (2 samples)",
+            );
+            assert!(a11y_plot.visible());
+            window.hover("roast-chart-canvas", cx);
+        })
+        .unwrap();
     }
 }
