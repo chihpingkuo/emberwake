@@ -5,6 +5,10 @@ edition = "2024"
 
 [dependencies]
 gpui-kit = "1.1.0"
+serialport = { version = "4.10.1", default-features = false }
+
+[dev-dependencies]
+gpui-kit = { version = "1.1.0", features = ["test-support"] }
 
 [profile.dev.package]
 gpui-pre = { opt-level = 3 }
