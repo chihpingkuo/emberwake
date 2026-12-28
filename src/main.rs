@@ -628,6 +628,19 @@ impl Emberwake {
         cx.notify();
     }
 
+    /// Resets the recorded roast chart and timer while in `Connected` state.
+    fn reset_roast(&mut self, cx: &mut Context<Self>) {
+        if self.state != AppState::Connected {
+            return;
+        }
+        self.elapsed_secs = 0;
+        self.sample_count = 0;
+        self.samples.clear();
+
+        println!("Roast chart & timer: reset");
+        cx.notify();
+    }
+
     fn apply_snapshot(&mut self, snapshot: KapokSnapshot) {
         match self.state {
             AppState::Idle => {}
@@ -1018,7 +1031,7 @@ impl Emberwake {
                 POLL_INTERVAL.as_secs()
             ),
             AppState::Connected => format!(
-                "Polling {DEFAULT_PORT_NAME} every {}s · Click Start to save and plot readings, or Off to disconnect",
+                "Polling {DEFAULT_PORT_NAME} every {}s · Click Start to record, Reset to clear chart and timer, or Off to disconnect",
                 POLL_INTERVAL.as_secs()
             ),
             AppState::Recording => {
@@ -1072,6 +1085,14 @@ impl Emberwake {
                         .label("Start")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.start_recording(cx);
+                        })),
+                )
+                .child(
+                    Button::new("reset-button")
+                        .secondary()
+                        .label("Reset")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reset_roast(cx);
                         })),
                 )
                 .child(
@@ -1374,6 +1395,7 @@ mod tests {
                 Some(Role::Button)
             );
             assert!(window.try_find("start-button").is_none());
+            assert!(window.try_find("reset-button").is_none());
             assert!(window.try_find("off-button").is_none());
             assert!(window.try_find("stop-button").is_none());
 
@@ -1414,11 +1436,19 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(window.find("roast-status").value(), Some("Connected"));
             assert!(window.find("start-button").visible());
+            assert!(window.find("reset-button").visible());
             assert!(window.find("off-button").visible());
             assert_eq!(
                 window
                     .within("control-buttons")
                     .find_by_label("Start")
+                    .role(),
+                Some(Role::Button)
+            );
+            assert_eq!(
+                window
+                    .within("control-buttons")
+                    .find_by_label("Reset")
                     .role(),
                 Some(Role::Button)
             );
@@ -1496,6 +1526,7 @@ mod tests {
             assert_eq!(window.find("roast-status").value(), Some("Idle"));
             assert!(window.find("on-button").visible());
             assert!(window.try_find("start-button").is_none());
+            assert!(window.try_find("reset-button").is_none());
             assert!(window.try_find("off-button").is_none());
             assert_eq!(
                 window.find(("channel-value", 1usize)).value(),
@@ -1550,6 +1581,7 @@ mod tests {
             );
             assert!(window.try_find("on-button").is_none());
             assert!(window.try_find("start-button").is_none());
+            assert!(window.try_find("reset-button").is_none());
             assert!(window.try_find("off-button").is_none());
 
             assert_eq!(
@@ -1841,6 +1873,7 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.find("start-button").bounds().center().x > win_width * 0.5);
+            assert!(window.find("reset-button").bounds().center().x > win_width * 0.5);
             assert!(window.find("off-button").bounds().center().x > win_width * 0.5);
             window.click("start-button", cx);
         })
@@ -2235,6 +2268,156 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(window.find("roast-time-value").value(), Some("00:00"));
             assert_eq!(window.find("roast-time-sub").value(), Some("Elapsed"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn clicking_reset_in_connected_state_resets_chart_and_timer_while_keeping_live_polling(
+        cx: &mut TestAppContext,
+    ) {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(AtomicUsize::new(0));
+
+        let scripted = ScriptedSource {
+            snapshots: VecDeque::from([
+                // Connected poll (On)
+                KapokSnapshot {
+                    et: Ok(80.0),
+                    bt: Ok(75.0),
+                    inlet: Ok(100.0),
+                    port_error: None,
+                },
+                // Recording sample #1 (00:00)
+                KapokSnapshot {
+                    et: Ok(120.0),
+                    bt: Ok(110.0),
+                    inlet: Ok(160.0),
+                    port_error: None,
+                },
+                // Recording sample #2 (00:03)
+                KapokSnapshot {
+                    et: Ok(165.0),
+                    bt: Ok(150.0),
+                    inlet: Ok(210.0),
+                    port_error: None,
+                },
+                // Connected poll after Reset (+3s)
+                KapokSnapshot {
+                    et: Ok(155.5),
+                    bt: Ok(142.3),
+                    inlet: Ok(198.7),
+                    port_error: None,
+                },
+            ]),
+            reads: Arc::clone(&reads),
+            closes: Arc::clone(&closes),
+        };
+
+        let (handle, view) = mount_test_window(cx, size(px(1024.), px(680.)), Box::new(scripted));
+
+        // 1. On -> Start -> advance 5s (2 samples recorded, timer at 00:05) -> Stop (Connected).
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("on-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("start-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("stop-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Verify Connected state holds the recorded chart (2 samples) and stopped timer (00:05).
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.state, AppState::Connected);
+            assert_eq!(app.samples.len(), 2);
+            assert_eq!(app.sample_count, 2);
+            assert_eq!(app.elapsed_secs, 5);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-status").value(), Some("Connected"));
+            assert!(window.find("reset-button").visible());
+            assert_eq!(window.find("roast-time-value").value(), Some("00:05"));
+            assert_eq!(window.find("roast-time-sub").value(), Some("Stopped"));
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("00:03 · 2 samples")
+            );
+            assert!(window.try_find("roast-chart-empty").is_none());
+
+            // 2. Click 'Reset' button in 'Connected' state.
+            window.click("reset-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 3. Verify chart and timer are reset, while state remains 'Connected', port stays open,
+        //    and live right-side readings remain displayed and continue polling.
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.state, AppState::Connected);
+            assert!(app.samples.is_empty());
+            assert_eq!(app.sample_count, 0);
+            assert_eq!(app.elapsed_secs, 0);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-status").value(), Some("Connected"));
+            assert_eq!(window.find("roast-time-value").value(), Some("00:00"));
+            assert_eq!(window.find("roast-time-sub").value(), Some("Ready"));
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("00:00 · 0 samples")
+            );
+            assert!(window.find("roast-chart-empty").visible());
+            let a11y_plot = window.find_by_label(
+                "Roast profile chart: Roast Time on x-axis, Temperature in °C on y-axis (0 samples)",
+            );
+            assert!(a11y_plot.visible());
+            // Existing live reading on the right is still visible immediately after Reset:
+            assert_eq!(
+                window.find(("channel-value", 1usize)).value(),
+                Some("165.0 °C")
+            );
+        })
+        .unwrap();
+
+        // Advancing 3s confirms Connected polling continues after Reset without plotting to chart.
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(("channel-value", 1usize)).value(),
+                Some("155.5 °C")
+            );
+            assert_eq!(
+                window.find(("channel-value", 2usize)).value(),
+                Some("142.3 °C")
+            );
+            assert_eq!(
+                window.find(("channel-value", 3usize)).value(),
+                Some("198.7 °C")
+            );
+            assert_eq!(window.find("roast-time-value").value(), Some("00:00"));
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("00:00 · 0 samples")
+            );
         })
         .unwrap();
     }
