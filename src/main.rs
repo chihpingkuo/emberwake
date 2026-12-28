@@ -3,6 +3,7 @@ mod kapok;
 
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::component::{
     ActiveTheme, GlobalState, Sizable, Size, StyledExt, WindowExt as _,
@@ -32,6 +33,8 @@ actions!(emberwake, [OpenAxisConfig]);
 pub(crate) const CONFIG_MENU_LABEL: &str = "Config";
 pub(crate) const AXIS_CONFIG_MENU_ITEM_LABEL: &str = "Chart Axis Range...";
 pub(crate) const AXIS_CONFIG_DIALOG_TITLE: &str = "Chart Axis Range";
+
+const ROAST_CLOCK_INTERVAL: Duration = Duration::from_secs(1);
 
 fn build_app_menus() -> Vec<Menu> {
     vec![Menu::new(CONFIG_MENU_LABEL).items([MenuItem::action(
@@ -336,11 +339,13 @@ struct Emberwake {
     axis_config: ChartAxisConfig,
     recording: bool,
     session_id: u64,
+    elapsed_secs: u64,
     sample_count: u64,
     latest: Option<KapokSnapshot>,
     samples: Vec<RoastSample>,
     source: Arc<Mutex<Box<dyn TemperatureSource>>>,
     poll_task: Option<Task<()>>,
+    timer_task: Option<Task<()>>,
 }
 
 impl Emberwake {
@@ -358,11 +363,13 @@ impl Emberwake {
             axis_config: ChartAxisConfig::default(),
             recording: false,
             session_id: 0,
+            elapsed_secs: 0,
             sample_count: 0,
             latest: None,
             samples: Vec::new(),
             source: Arc::new(Mutex::new(source)),
             poll_task: None,
+            timer_task: None,
         }
     }
 
@@ -469,6 +476,7 @@ impl Emberwake {
     fn start_roast(&mut self, cx: &mut Context<Self>) {
         self.recording = true;
         self.session_id = self.session_id.wrapping_add(1);
+        self.elapsed_secs = 0;
         self.sample_count = 0;
         self.samples.clear();
 
@@ -481,6 +489,26 @@ impl Emberwake {
             BAUD_RATE,
             POLL_INTERVAL.as_secs()
         );
+
+        self.timer_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(ROAST_CLOCK_INTERVAL).await;
+                let should_continue = this
+                    .update(cx, |view, cx| {
+                        if !view.recording || view.session_id != session {
+                            return false;
+                        }
+                        view.elapsed_secs = view.elapsed_secs.saturating_add(1);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+
+                if !should_continue {
+                    break;
+                }
+            }
+        }));
 
         self.poll_task = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -524,6 +552,7 @@ impl Emberwake {
         self.recording = false;
         self.session_id = self.session_id.wrapping_add(1);
         self.poll_task = None;
+        self.timer_task = None;
 
         let source = Arc::clone(&self.source);
         cx.background_executor()
@@ -540,6 +569,7 @@ impl Emberwake {
 
     fn apply_snapshot(&mut self, snapshot: KapokSnapshot) {
         let elapsed_secs = self.sample_count as f64 * POLL_INTERVAL.as_secs_f64();
+        self.elapsed_secs = self.elapsed_secs.max(elapsed_secs.round() as u64);
         self.sample_count = self.sample_count.saturating_add(1);
         println!(
             "Sample #{} ({}): ET={}, BT={}, Inlet={}",
@@ -552,6 +582,54 @@ impl Emberwake {
         self.samples
             .push(RoastSample::from_snapshot(elapsed_secs, &snapshot));
         self.latest = Some(snapshot);
+    }
+
+    fn render_roast_time_card(&self, cx: &App) -> impl IntoElement {
+        let time_text = format_roast_time(self.elapsed_secs as f64);
+        let subtitle_text = if self.recording {
+            "Elapsed"
+        } else if self.sample_count > 0 || self.elapsed_secs > 0 {
+            "Stopped"
+        } else {
+            "Ready"
+        };
+
+        h_flex()
+            .id("roast-time-card")
+            .test_support()
+            .w_full()
+            .px_3()
+            .py_2()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(
+                v_flex()
+                    .gap(px(2.))
+                    .child(
+                        Label::new("Roast Time")
+                            .id("roast-time-label")
+                            .text_xs()
+                            .font_semibold(),
+                    )
+                    .child(
+                        Label::new(subtitle_text)
+                            .id("roast-time-sub")
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+            )
+            .child(
+                Label::new(time_text)
+                    .id("roast-time-value")
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_2xl()
+                    .font_bold(),
+            )
     }
 
     fn render_channel_card(&self, channel: KapokChannel, cx: &App) -> impl IntoElement {
@@ -657,6 +735,7 @@ impl Emberwake {
                     )
                     .child(status_tag),
             )
+            .child(self.render_roast_time_card(cx))
             .child(
                 h_flex()
                     .w_full()
@@ -1426,7 +1505,7 @@ mod tests {
 
         let (handle, view) = mount_test_window(cx, size(px(1080.), px(720.)), Box::new(scripted));
 
-        // 1. Default X-axis range is -1.0 to 15.0 minutes and Y-axis range is 0 to 300 °C.
+        // 1. Default X-axis range is -1.0 to 15.0 minutes and Y-axis range is 0 to 380 °C.
         view.read_with(cx, |app, _| {
             assert_eq!(
                 app.axis_config,
@@ -1434,7 +1513,7 @@ mod tests {
                     x_min_mins: -1.0,
                     x_max_mins: 15.0,
                     y_min_c: 0.0,
-                    y_max_c: 300.0,
+                    y_max_c: 380.0,
                 }
             );
         });
@@ -1445,7 +1524,7 @@ mod tests {
             assert!(window.try_find("axis-config-panel").is_none());
             assert_eq!(
                 window.find("roast-chart-axis-range").value(),
-                Some("X: -1.0 to 15.0 min · Y: 0 to 300 °C")
+                Some("X: -1.0 to 15.0 min · Y: 0 to 380 °C")
             );
 
             // Top menu bar exposes the "Config" menu button.
@@ -1465,7 +1544,7 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
 
-        // 3. Verify popup config panel is open and pre-filled with -1.0..15.0 min and 0..300 °C.
+        // 3. Verify popup config panel is open and pre-filled with -1.0..15.0 min and 0..380 °C.
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.has_active_dialog(cx));
@@ -1487,7 +1566,7 @@ mod tests {
             );
             assert_eq!(
                 window.within("y-max-field").find("input-state").value(),
-                Some("300")
+                Some("380")
             );
 
             // 4. Invalid range (X min >= X max) shows an error and keeps dialog open.
@@ -1600,7 +1679,7 @@ mod tests {
             assert!(!window.has_active_dialog(cx));
             assert_eq!(
                 window.find("roast-chart-axis-range").value(),
-                Some("X: -1.0 to 15.0 min · Y: 0 to 300 °C")
+                Some("X: -1.0 to 15.0 min · Y: 0 to 380 °C")
             );
         })
         .unwrap();
@@ -1608,5 +1687,132 @@ mod tests {
         view.read_with(cx, |app, _| {
             assert_eq!(app.axis_config, ChartAxisConfig::default());
         });
+    }
+
+    #[gpui_kit::test]
+    fn displays_roast_time_above_temperature_readings_on_right(cx: &mut TestAppContext) {
+        let scripted = ScriptedSource {
+            snapshots: VecDeque::from([
+                KapokSnapshot {
+                    et: Ok(30.0),
+                    bt: Ok(29.0),
+                    inlet: Ok(33.0),
+                    port_error: None,
+                },
+                KapokSnapshot {
+                    et: Ok(150.0),
+                    bt: Ok(132.5),
+                    inlet: Ok(210.0),
+                    port_error: None,
+                },
+            ]),
+            reads: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let win_width = px(1024.);
+        let win_height = px(680.);
+        let (handle, _view) =
+            mount_test_window(cx, size(win_width, win_height), Box::new(scripted));
+
+        // 1. Verify Roast Time sits on the right side strictly above all 3 temperature readings.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            let time_card = window.find("roast-time-card");
+            let time_label = window.find("roast-time-label");
+            let time_sub = window.find("roast-time-sub");
+            let time_value = window.find("roast-time-value");
+
+            assert!(time_card.visible());
+            assert_eq!(time_label.value(), Some("Roast Time"));
+            assert_eq!(time_sub.value(), Some("Ready"));
+            assert_eq!(time_value.value(), Some("00:00"));
+
+            assert!(
+                time_card.bounds().center().x > win_width * 0.5,
+                "expected roast time card on the right half, got {:?}",
+                time_card.bounds()
+            );
+
+            for idx in 1usize..=3 {
+                let ch_card = window.find(("channel-card", idx));
+                let ch_value = window.find(("channel-value", idx));
+                assert!(
+                    time_card.bounds().bottom() <= ch_card.bounds().top(),
+                    "expected roast time card ({:?}) above temperature card #{idx} ({:?})",
+                    time_card.bounds(),
+                    ch_card.bounds()
+                );
+                assert!(
+                    time_value.bounds().bottom() <= ch_value.bounds().top(),
+                    "expected roast time value ({:?}) above temperature value #{idx} ({:?})",
+                    time_value.bounds(),
+                    ch_value.bounds()
+                );
+            }
+        })
+        .unwrap();
+
+        // 2. Start Roast -> clock starts at 00:00 ("Elapsed") and ticks every second.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("toggle-roast", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-time-value").value(), Some("00:00"));
+            assert_eq!(window.find("roast-time-sub").value(), Some("Elapsed"));
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-time-value").value(), Some("00:01"));
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-time-value").value(), Some("00:03"));
+            assert_eq!(
+                window.find(("channel-value", 1usize)).value(),
+                Some("150.0 °C")
+            );
+        })
+        .unwrap();
+
+        // 3. Stop Roast -> preserves final roast time ("00:03", "Stopped") while stopped.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("toggle-roast", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-time-value").value(), Some("00:03"));
+            assert_eq!(window.find("roast-time-sub").value(), Some("Stopped"));
+
+            // 4. Starting a new roast resets roast time back to 00:00.
+            window.click("toggle-roast", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-time-value").value(), Some("00:00"));
+            assert_eq!(window.find("roast-time-sub").value(), Some("Elapsed"));
+        })
+        .unwrap();
     }
 }
