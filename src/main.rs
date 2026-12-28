@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui_kit::component::{
     ActiveTheme, GlobalState, Sizable, Size, StyledExt, WindowExt as _,
-    button::{Button, ButtonVariant, ButtonVariants},
+    button::{Button, ButtonVariants},
     dialog::DialogFooter,
     h_flex,
     input::{InputEvent, InputState, NumberInput},
@@ -333,12 +333,30 @@ impl Render for AxisConfigForm {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppState {
+    Idle,
+    Connected,
+    Recording,
+}
+
+impl AppState {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Connected => "Connected",
+            Self::Recording => "Recording",
+        }
+    }
+}
+
 struct Emberwake {
     focus_handle: FocusHandle,
     menu_bar: Entity<AppMenuBar>,
     axis_config: ChartAxisConfig,
-    recording: bool,
-    session_id: u64,
+    state: AppState,
+    poll_session_id: u64,
+    roast_session_id: u64,
     elapsed_secs: u64,
     sample_count: u64,
     latest: Option<KapokSnapshot>,
@@ -361,8 +379,9 @@ impl Emberwake {
             focus_handle,
             menu_bar,
             axis_config: ChartAxisConfig::default(),
-            recording: false,
-            session_id: 0,
+            state: AppState::Idle,
+            poll_session_id: 0,
+            roast_session_id: 0,
             elapsed_secs: 0,
             sample_count: 0,
             latest: None,
@@ -465,50 +484,10 @@ impl Emberwake {
             .child(self.menu_bar.clone())
     }
 
-    fn toggle_roast(&mut self, cx: &mut Context<Self>) {
-        if self.recording {
-            self.stop_roast(cx);
-        } else {
-            self.start_roast(cx);
-        }
-    }
-
-    fn start_roast(&mut self, cx: &mut Context<Self>) {
-        self.recording = true;
-        self.session_id = self.session_id.wrapping_add(1);
-        self.elapsed_secs = 0;
-        self.sample_count = 0;
-        self.samples.clear();
-
-        let session = self.session_id;
+    fn start_polling(&mut self, cx: &mut Context<Self>) {
+        self.poll_session_id = self.poll_session_id.wrapping_add(1);
+        let poll_session = self.poll_session_id;
         let source = Arc::clone(&self.source);
-
-        println!(
-            "Roast recording: started (polling {} @ {} 8N1 every {}s)",
-            DEFAULT_PORT_NAME,
-            BAUD_RATE,
-            POLL_INTERVAL.as_secs()
-        );
-
-        self.timer_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(ROAST_CLOCK_INTERVAL).await;
-                let should_continue = this
-                    .update(cx, |view, cx| {
-                        if !view.recording || view.session_id != session {
-                            return false;
-                        }
-                        view.elapsed_secs = view.elapsed_secs.saturating_add(1);
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-
-                if !should_continue {
-                    break;
-                }
-            }
-        }));
 
         self.poll_task = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -528,7 +507,7 @@ impl Emberwake {
 
                 let should_continue = this
                     .update(cx, |view, cx| {
-                        if !view.recording || view.session_id != session {
+                        if view.state == AppState::Idle || view.poll_session_id != poll_session {
                             return false;
                         }
                         view.apply_snapshot(snapshot);
@@ -544,15 +523,62 @@ impl Emberwake {
                 cx.background_executor().timer(POLL_INTERVAL).await;
             }
         }));
+    }
 
+    fn start_roast_timer(&mut self, cx: &mut Context<Self>) {
+        self.roast_session_id = self.roast_session_id.wrapping_add(1);
+        let roast_session = self.roast_session_id;
+
+        self.timer_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(ROAST_CLOCK_INTERVAL).await;
+                let should_continue = this
+                    .update(cx, |view, cx| {
+                        if view.state != AppState::Recording
+                            || view.roast_session_id != roast_session
+                        {
+                            return false;
+                        }
+                        view.elapsed_secs = view.elapsed_secs.saturating_add(1);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+
+                if !should_continue {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Transitions `Idle -> Connected` when the `'On'` button is clicked.
+    fn turn_on(&mut self, cx: &mut Context<Self>) {
+        if self.state != AppState::Idle {
+            return;
+        }
+        self.state = AppState::Connected;
+        println!(
+            "Connection: On (polling {} @ {} 8N1 every {}s)",
+            DEFAULT_PORT_NAME,
+            BAUD_RATE,
+            POLL_INTERVAL.as_secs()
+        );
+        self.start_polling(cx);
         cx.notify();
     }
 
-    fn stop_roast(&mut self, cx: &mut Context<Self>) {
-        self.recording = false;
-        self.session_id = self.session_id.wrapping_add(1);
+    /// Transitions `Connected -> Idle` when the `'Off'` button is clicked.
+    fn turn_off(&mut self, cx: &mut Context<Self>) {
+        if self.state != AppState::Connected {
+            return;
+        }
+        self.state = AppState::Idle;
+        self.poll_session_id = self.poll_session_id.wrapping_add(1);
+        self.roast_session_id = self.roast_session_id.wrapping_add(1);
         self.poll_task = None;
         self.timer_task = None;
+        self.latest = None;
 
         let source = Arc::clone(&self.source);
         cx.background_executor()
@@ -563,35 +589,87 @@ impl Emberwake {
             })
             .detach();
 
-        println!("Roast recording: stopped");
+        println!("Connection: Off (Idle)");
+        cx.notify();
+    }
+
+    /// Transitions `Connected -> Recording` when the `'Start'` button is clicked.
+    fn start_recording(&mut self, cx: &mut Context<Self>) {
+        if self.state != AppState::Connected {
+            return;
+        }
+        self.state = AppState::Recording;
+        self.elapsed_secs = 0;
+        self.sample_count = 0;
+        self.samples.clear();
+
+        println!(
+            "Roast recording: started (saving & plotting {} @ {} 8N1 every {}s)",
+            DEFAULT_PORT_NAME,
+            BAUD_RATE,
+            POLL_INTERVAL.as_secs()
+        );
+
+        self.start_roast_timer(cx);
+        self.start_polling(cx);
+        cx.notify();
+    }
+
+    /// Transitions `Recording -> Connected` when the `'Stop'` button is clicked.
+    fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        if self.state != AppState::Recording {
+            return;
+        }
+        self.state = AppState::Connected;
+        self.roast_session_id = self.roast_session_id.wrapping_add(1);
+        self.timer_task = None;
+
+        println!("Roast recording: stopped (Connected)");
         cx.notify();
     }
 
     fn apply_snapshot(&mut self, snapshot: KapokSnapshot) {
-        let elapsed_secs = self.sample_count as f64 * POLL_INTERVAL.as_secs_f64();
-        self.elapsed_secs = self.elapsed_secs.max(elapsed_secs.round() as u64);
-        self.sample_count = self.sample_count.saturating_add(1);
-        println!(
-            "Sample #{} ({}): ET={}, BT={}, Inlet={}",
-            self.sample_count,
-            format_roast_time(elapsed_secs),
-            format_temperature(Some(&snapshot.et)),
-            format_temperature(Some(&snapshot.bt)),
-            format_temperature(Some(&snapshot.inlet)),
-        );
-        self.samples
-            .push(RoastSample::from_snapshot(elapsed_secs, &snapshot));
-        self.latest = Some(snapshot);
+        match self.state {
+            AppState::Idle => {}
+            AppState::Connected => {
+                println!(
+                    "Connected poll: ET={}, BT={}, Inlet={}",
+                    format_temperature(Some(&snapshot.et)),
+                    format_temperature(Some(&snapshot.bt)),
+                    format_temperature(Some(&snapshot.inlet)),
+                );
+                self.latest = Some(snapshot);
+            }
+            AppState::Recording => {
+                let elapsed_secs = self.sample_count as f64 * POLL_INTERVAL.as_secs_f64();
+                self.elapsed_secs = self.elapsed_secs.max(elapsed_secs.round() as u64);
+                self.sample_count = self.sample_count.saturating_add(1);
+                println!(
+                    "Sample #{} ({}): ET={}, BT={}, Inlet={}",
+                    self.sample_count,
+                    format_roast_time(elapsed_secs),
+                    format_temperature(Some(&snapshot.et)),
+                    format_temperature(Some(&snapshot.bt)),
+                    format_temperature(Some(&snapshot.inlet)),
+                );
+                self.samples
+                    .push(RoastSample::from_snapshot(elapsed_secs, &snapshot));
+                self.latest = Some(snapshot);
+            }
+        }
     }
 
     fn render_roast_time_card(&self, cx: &App) -> impl IntoElement {
         let time_text = format_roast_time(self.elapsed_secs as f64);
-        let subtitle_text = if self.recording {
-            "Elapsed"
-        } else if self.sample_count > 0 || self.elapsed_secs > 0 {
-            "Stopped"
-        } else {
-            "Ready"
+        let subtitle_text = match self.state {
+            AppState::Recording => "Elapsed",
+            AppState::Idle | AppState::Connected => {
+                if self.sample_count > 0 || self.elapsed_secs > 0 {
+                    "Stopped"
+                } else {
+                    "Ready"
+                }
+            }
         };
 
         h_flex()
@@ -696,19 +774,16 @@ impl Emberwake {
     }
 
     fn render_top_right_temperatures(&self, cx: &App) -> impl IntoElement {
-        let has_port_error = self
-            .latest
-            .as_ref()
-            .is_some_and(|snap| snap.port_error.is_some());
+        let has_port_error = self.state != AppState::Idle
+            && self
+                .latest
+                .as_ref()
+                .is_some_and(|snap| snap.port_error.is_some());
 
-        let status_tag = if !self.recording {
-            Tag::secondary().with_size(Size::Small).child("Idle")
-        } else if has_port_error {
-            Tag::danger().with_size(Size::Small).child("COM3 Error")
-        } else if self.sample_count > 0 {
-            Tag::success().with_size(Size::Small).child("Live · 3s")
-        } else {
-            Tag::info().with_size(Size::Small).child("Connecting...")
+        let state_tag = match self.state {
+            AppState::Idle => Tag::secondary().with_size(Size::Small).child("Idle"),
+            AppState::Connected => Tag::info().with_size(Size::Small).child("Connected"),
+            AppState::Recording => Tag::success().with_size(Size::Small).child("Recording"),
         };
 
         v_flex()
@@ -733,7 +808,19 @@ impl Emberwake {
                             .font_medium()
                             .text_color(cx.theme().muted_foreground),
                     )
-                    .child(status_tag),
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when(has_port_error, |this| {
+                                this.child(
+                                    Tag::danger()
+                                        .with_size(Size::Small)
+                                        .child(format!("{DEFAULT_PORT_NAME} Error")),
+                                )
+                            })
+                            .child(state_tag),
+                    ),
             )
             .child(self.render_roast_time_card(cx))
             .child(
@@ -785,7 +872,15 @@ impl Emberwake {
         );
         let has_plotted_points = self.samples.iter().any(RoastSample::has_any_reading);
         let empty_hint = if self.samples.is_empty() {
-            Some("No roast data yet — click Start Roast to plot temperatures")
+            match self.state {
+                AppState::Idle => {
+                    Some("No roast data yet — click On, then Start to plot temperatures")
+                }
+                AppState::Connected => {
+                    Some("Connected — click Start to save and plot temperatures")
+                }
+                AppState::Recording => Some("Waiting for first temperature reading..."),
+            }
         } else if !has_plotted_points {
             Some("Waiting for valid temperature readings...")
         } else {
@@ -916,41 +1011,92 @@ impl Emberwake {
     }
 
     fn render_right_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = if self.recording {
-            "Recording roast profile..."
-        } else {
-            "Emberwake — Ready to roast"
-        };
-        let subtitle = if self.recording {
-            if self.sample_count > 0 {
-                format!(
-                    "Polling {DEFAULT_PORT_NAME} every {}s · {} samples read",
-                    POLL_INTERVAL.as_secs(),
-                    self.sample_count
-                )
-            } else {
-                format!(
-                    "Reading ET, BT, and Inlet from {DEFAULT_PORT_NAME} every {}s...",
-                    POLL_INTERVAL.as_secs()
-                )
-            }
-        } else {
-            format!(
-                "Click Start Roast to read ET, BT, and Inlet from {DEFAULT_PORT_NAME} every {} seconds",
+        let status = self.state.label();
+        let subtitle = match self.state {
+            AppState::Idle => format!(
+                "Click On to connect to {DEFAULT_PORT_NAME} and poll ET, BT, and Inlet every {} seconds",
                 POLL_INTERVAL.as_secs()
-            )
+            ),
+            AppState::Connected => format!(
+                "Polling {DEFAULT_PORT_NAME} every {}s · Click Start to save and plot readings, or Off to disconnect",
+                POLL_INTERVAL.as_secs()
+            ),
+            AppState::Recording => {
+                if self.sample_count > 0 {
+                    format!(
+                        "Polling {DEFAULT_PORT_NAME} every {}s · {} samples saved and plotted",
+                        POLL_INTERVAL.as_secs(),
+                        self.sample_count
+                    )
+                } else {
+                    format!(
+                        "Recording ET, BT, and Inlet from {DEFAULT_PORT_NAME} every {}s...",
+                        POLL_INTERVAL.as_secs()
+                    )
+                }
+            }
         };
 
-        let (action, variant) = if self.recording {
-            ("Stop Roast", ButtonVariant::Danger)
+        let port_error = if self.state != AppState::Idle {
+            self.latest
+                .as_ref()
+                .and_then(|snap| snap.port_error.clone())
         } else {
-            ("Start Roast", ButtonVariant::Primary)
+            None
         };
 
-        let port_error = self
-            .latest
-            .as_ref()
-            .and_then(|snap| snap.port_error.clone());
+        let controls_row = match self.state {
+            AppState::Idle => h_flex()
+                .id("control-buttons")
+                .test_support()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    Button::new("on-button")
+                        .primary()
+                        .label("On")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.turn_on(cx);
+                        })),
+                ),
+            AppState::Connected => h_flex()
+                .id("control-buttons")
+                .test_support()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    Button::new("start-button")
+                        .primary()
+                        .label("Start")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.start_recording(cx);
+                        })),
+                )
+                .child(
+                    Button::new("off-button")
+                        .secondary()
+                        .label("Off")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.turn_off(cx);
+                        })),
+                ),
+            AppState::Recording => h_flex()
+                .id("control-buttons")
+                .test_support()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    Button::new("stop-button")
+                        .danger()
+                        .label("Stop")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.stop_recording(cx);
+                        })),
+                ),
+        };
 
         v_flex()
             .id("roast-controls")
@@ -988,14 +1134,7 @@ impl Emberwake {
                         .text_color(cx.theme().danger),
                 )
             })
-            .child(
-                Button::new("toggle-roast")
-                    .with_variant(variant)
-                    .label(action)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_roast(cx);
-                    })),
-            )
+            .child(controls_row)
     }
 }
 
@@ -1056,8 +1195,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        AXIS_CONFIG_DIALOG_TITLE, AXIS_CONFIG_MENU_ITEM_LABEL, CONFIG_MENU_LABEL, Emberwake,
-        format_channel_subtitle, format_temperature,
+        AXIS_CONFIG_DIALOG_TITLE, AXIS_CONFIG_MENU_ITEM_LABEL, AppState, CONFIG_MENU_LABEL,
+        Emberwake, format_channel_subtitle, format_temperature,
     };
     use crate::chart::{ChartAxisConfig, RoastSample};
     use crate::kapok::{KapokChannel, KapokSnapshot, POLL_INTERVAL, TemperatureSource};
@@ -1136,30 +1275,59 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn clicking_start_roast_polls_three_readings_every_three_seconds_in_top_right(
-        cx: &mut TestAppContext,
-    ) {
+    fn state_machine_transitions_and_polls_and_plots_per_state(cx: &mut TestAppContext) {
         let reads = Arc::new(AtomicUsize::new(0));
         let closes = Arc::new(AtomicUsize::new(0));
 
         let scripted = ScriptedSource {
             snapshots: VecDeque::from([
+                // Connected poll #1 (after clicking On)
+                KapokSnapshot {
+                    et: Ok(90.0),
+                    bt: Ok(85.0),
+                    inlet: Ok(120.0),
+                    port_error: None,
+                },
+                // Connected poll #2 (+3s in Connected)
+                KapokSnapshot {
+                    et: Ok(98.5),
+                    bt: Ok(92.4),
+                    inlet: Ok(135.2),
+                    port_error: None,
+                },
+                // Connected poll #3 (after Off -> On reconnect)
+                KapokSnapshot {
+                    et: Ok(110.0),
+                    bt: Ok(104.0),
+                    inlet: Ok(150.0),
+                    port_error: None,
+                },
+                // Recording sample #1 (00:00 after clicking Start)
                 KapokSnapshot {
                     et: Ok(28.5),
                     bt: Ok(27.2),
                     inlet: Ok(31.0),
                     port_error: None,
                 },
+                // Recording sample #2 (00:03)
                 KapokSnapshot {
                     et: Ok(165.4),
                     bt: Ok(142.8),
                     inlet: Ok(230.1),
                     port_error: None,
                 },
+                // Recording sample #3 (00:06, with per-channel sensor error)
                 KapokSnapshot {
                     et: Ok(205.0),
                     bt: Ok(193.6),
                     inlet: Err("No sensor".to_string()),
+                    port_error: None,
+                },
+                // Connected poll after clicking Stop (+3s in Connected: displayed on right, NOT plotted)
+                KapokSnapshot {
+                    et: Ok(180.2),
+                    bt: Ok(170.8),
+                    inlet: Ok(195.4),
                     port_error: None,
                 },
             ]),
@@ -1172,7 +1340,11 @@ mod tests {
         let (handle, view) =
             mount_test_window(cx, size(win_width, win_height), Box::new(scripted));
 
-        // 1. Verify initial idle state and top-right geometric placement of the 3 readings.
+        // 1. App starts in 'Idle' state with 'On' button and no temperature polling.
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.state, AppState::Idle);
+            assert!(app.samples.is_empty());
+        });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
 
@@ -1195,7 +1367,17 @@ mod tests {
                 bounds
             );
 
-            // All 3 channel cards start at "--.- °C" and no serial poll has run yet.
+            assert_eq!(window.find("roast-status").value(), Some("Idle"));
+            assert!(window.find("on-button").visible());
+            assert_eq!(
+                window.within("control-buttons").find_by_label("On").role(),
+                Some(Role::Button)
+            );
+            assert!(window.try_find("start-button").is_none());
+            assert!(window.try_find("off-button").is_none());
+            assert!(window.try_find("stop-button").is_none());
+
+            // All 3 channel cards start at "--.- °C".
             assert_eq!(
                 window.find(("channel-value", 1usize)).value(),
                 Some("--.- °C")
@@ -1208,28 +1390,168 @@ mod tests {
                 window.find(("channel-value", 3usize)).value(),
                 Some("--.- °C")
             );
-            assert_eq!(
-                window.find("roast-status").value(),
-                Some("Emberwake — Ready to roast")
-            );
         })
         .unwrap();
+
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
         assert_eq!(reads.load(Ordering::SeqCst), 0);
 
-        // 2. Click "Start Roast" -> immediately performs initial 3-channel read.
+        // 2. Click 'On' button -> transfers to 'Connected' state, polls readings & displays on right,
+        //    without saving or plotting to the chart.
         cx.update_window(handle.into(), |_, window, cx| {
-            window.click("toggle-roast", cx);
+            window.click("on-button", cx);
         })
         .unwrap();
         cx.run_until_parked();
 
         assert_eq!(reads.load(Ordering::SeqCst), 1);
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.state, AppState::Connected);
+            assert!(app.samples.is_empty());
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-status").value(), Some("Connected"));
+            assert!(window.find("start-button").visible());
+            assert!(window.find("off-button").visible());
+            assert_eq!(
+                window
+                    .within("control-buttons")
+                    .find_by_label("Start")
+                    .role(),
+                Some(Role::Button)
+            );
+            assert_eq!(
+                window.within("control-buttons").find_by_label("Off").role(),
+                Some(Role::Button)
+            );
+            assert!(window.try_find("on-button").is_none());
+            assert!(window.try_find("stop-button").is_none());
+
+            // Readings displayed on the right:
+            assert_eq!(
+                window.find(("channel-value", 1usize)).value(),
+                Some("90.0 °C")
+            );
+            assert_eq!(
+                window.find(("channel-value", 2usize)).value(),
+                Some("85.0 °C")
+            );
+            assert_eq!(
+                window.find(("channel-value", 3usize)).value(),
+                Some("120.0 °C")
+            );
+            // Chart still empty (nothing saved or plotted in Connected state):
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("00:00 · 0 samples")
+            );
+            assert!(window.find("roast-chart-empty").visible());
+        })
+        .unwrap();
+
+        // Advance 3 seconds in 'Connected' state -> polls again & updates right display, chart still 0 samples.
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.state, AppState::Connected);
+            assert!(app.samples.is_empty());
+        });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(
-                window.find("roast-status").value(),
-                Some("Recording roast profile...")
+                window.find(("channel-value", 1usize)).value(),
+                Some("98.5 °C")
             );
+            assert_eq!(
+                window.find(("channel-value", 2usize)).value(),
+                Some("92.4 °C")
+            );
+            assert_eq!(
+                window.find(("channel-value", 3usize)).value(),
+                Some("135.2 °C")
+            );
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("00:00 · 0 samples")
+            );
+        })
+        .unwrap();
+
+        // 3. In 'Connected' state, click 'Off' button -> goes back to 'Idle' state and stops polling.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("off-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.state, AppState::Idle);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-status").value(), Some("Idle"));
+            assert!(window.find("on-button").visible());
+            assert!(window.try_find("start-button").is_none());
+            assert!(window.try_find("off-button").is_none());
+            assert_eq!(
+                window.find(("channel-value", 1usize)).value(),
+                Some("--.- °C")
+            );
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_secs(9));
+        cx.run_until_parked();
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+        // 4. Click 'On' to return to 'Connected', then click 'Start' -> transfers to 'Recording' state.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("on-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(("channel-value", 1usize)).value(),
+                Some("110.0 °C")
+            );
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("00:00 · 0 samples")
+            );
+
+            window.click("start-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Recording sample #1 at 00:00 is polled, displayed on right, and saved & plotted in chart.
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.state, AppState::Recording);
+            assert_eq!(app.samples.len(), 1);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-status").value(), Some("Recording"));
+            assert!(window.find("stop-button").visible());
+            assert_eq!(
+                window
+                    .within("control-buttons")
+                    .find_by_label("Stop")
+                    .role(),
+                Some(Role::Button)
+            );
+            assert!(window.try_find("on-button").is_none());
+            assert!(window.try_find("start-button").is_none());
+            assert!(window.try_find("off-button").is_none());
+
             assert_eq!(
                 window.find(("channel-value", 1usize)).value(),
                 Some("28.5 °C")
@@ -1250,15 +1572,14 @@ mod tests {
         })
         .unwrap();
 
-        // 3. Before 3 seconds elapse (2.9s), no second read occurs.
+        // 5. Before 3 seconds elapse (2.9s), no next poll occurs; at 3.0s, sample #2 is saved & plotted.
         cx.executor().advance_clock(Duration::from_millis(2900));
         cx.run_until_parked();
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
 
-        // Completing the 3-second interval triggers poll #2 and updates top-right readings + chart.
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
-        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert_eq!(reads.load(Ordering::SeqCst), 5);
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -1281,10 +1602,10 @@ mod tests {
         })
         .unwrap();
 
-        // 4. Another 3 seconds triggers poll #3 (including per-channel error isolation).
+        // Another 3 seconds triggers sample #3 (including per-channel error isolation).
         cx.executor().advance_clock(POLL_INTERVAL);
         cx.run_until_parked();
-        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert_eq!(reads.load(Ordering::SeqCst), 6);
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -1311,7 +1632,6 @@ mod tests {
         })
         .unwrap();
 
-        // Verify recorded samples match elapsed roast times (0s, 3s, 6s) and temperatures.
         view.read_with(cx, |app, _| {
             assert_eq!(
                 app.samples,
@@ -1338,19 +1658,61 @@ mod tests {
             );
         });
 
-        // 5. Clicking "Stop Roast" stops the 3-second polling loop, closes COM3,
-        //    and preserves the recorded roast profile on the chart.
+        // 6. In 'Recording' state, click 'Stop' button -> returns to 'Connected' state:
+        //    port stays open, chart preserves the 3 recorded samples, and polling continues on the right.
         cx.update_window(handle.into(), |_, window, cx| {
-            window.click("toggle-roast", cx);
+            window.click("stop-button", cx);
         })
         .unwrap();
         cx.run_until_parked();
-        assert_eq!(closes.load(Ordering::SeqCst), 1);
 
+        // Port was NOT closed on Stop (closes remains 1 from earlier Off).
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.state, AppState::Connected);
+            assert_eq!(app.samples.len(), 3);
+        });
+
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(reads.load(Ordering::SeqCst), 7);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-status").value(), Some("Connected"));
+            assert!(window.find("start-button").visible());
+            assert!(window.find("off-button").visible());
+            // Right-side readings updated with the live Connected poll:
+            assert_eq!(
+                window.find(("channel-value", 1usize)).value(),
+                Some("180.2 °C")
+            );
+            assert_eq!(
+                window.find(("channel-value", 2usize)).value(),
+                Some("170.8 °C")
+            );
+            assert_eq!(
+                window.find(("channel-value", 3usize)).value(),
+                Some("195.4 °C")
+            );
+            // Chart summary and saved samples unchanged while in Connected state:
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("00:06 · 3 samples")
+            );
+
+            // 7. Click 'Off' in 'Connected' state -> returns to 'Idle', closes port, stops polling.
+            window.click("off-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(closes.load(Ordering::SeqCst), 2);
         cx.executor().advance_clock(Duration::from_secs(9));
         cx.run_until_parked();
-        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert_eq!(reads.load(Ordering::SeqCst), 7);
         view.read_with(cx, |app, _| {
+            assert_eq!(app.state, AppState::Idle);
             assert_eq!(app.samples.len(), 3);
         });
     }
@@ -1361,6 +1723,12 @@ mod tests {
     ) {
         let scripted = ScriptedSource {
             snapshots: VecDeque::from([
+                KapokSnapshot {
+                    et: Ok(80.0),
+                    bt: Ok(75.0),
+                    inlet: Ok(110.0),
+                    port_error: None,
+                },
                 KapokSnapshot {
                     et: Ok(95.0),
                     bt: Ok(88.0),
@@ -1396,14 +1764,14 @@ mod tests {
             let controls = window.find("roast-controls");
             let status = window.find("roast-status");
             let subtitle = window.find("roast-subtitle");
-            let button = window.find("toggle-roast");
+            let button = window.find("on-button");
 
             assert!(chart_panel.visible());
             assert!(chart_canvas.visible());
             assert!(controls.visible());
             assert!(button.visible());
 
-            // 1. Chart sits on the left; status text and Start/Stop button sit on the right.
+            // 1. Chart sits on the left; status text and control buttons sit on the right.
             assert!(
                 chart_panel.bounds().center().x < win_width * 0.5,
                 "expected chart panel on the left half, got {:?}",
@@ -1427,7 +1795,7 @@ mod tests {
             );
             assert!(
                 button.bounds().center().x > win_width * 0.5,
-                "expected Start/Stop button on the right half, got {:?}",
+                "expected On button on the right half, got {:?}",
                 button.bounds()
             );
 
@@ -1463,9 +1831,18 @@ mod tests {
         })
         .unwrap();
 
-        // Start recording, hover the live chart after 2 samples, and verify updated plot state.
+        // Connect (On), then Start recording, hover the live chart after 2 samples, and verify plot state.
         cx.update_window(handle.into(), |_, window, cx| {
-            window.click("toggle-roast", cx);
+            window.click("on-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("start-button").bounds().center().x > win_width * 0.5);
+            assert!(window.find("off-button").bounds().center().x > win_width * 0.5);
+            window.click("start-button", cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -1474,6 +1851,7 @@ mod tests {
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
+            assert!(window.find("stop-button").bounds().center().x > win_width * 0.5);
             let a11y_plot = window.find_by_label(
                 "Roast profile chart: Roast Time on x-axis, Temperature in °C on y-axis (2 samples)",
             );
@@ -1693,16 +2071,39 @@ mod tests {
     fn displays_roast_time_above_temperature_readings_on_right(cx: &mut TestAppContext) {
         let scripted = ScriptedSource {
             snapshots: VecDeque::from([
+                // Connected poll (On)
+                KapokSnapshot {
+                    et: Ok(26.0),
+                    bt: Ok(25.5),
+                    inlet: Ok(28.0),
+                    port_error: None,
+                },
+                // Connected poll (+3s)
+                KapokSnapshot {
+                    et: Ok(27.0),
+                    bt: Ok(26.5),
+                    inlet: Ok(29.0),
+                    port_error: None,
+                },
+                // Recording sample #1 (Start -> 00:00)
                 KapokSnapshot {
                     et: Ok(30.0),
                     bt: Ok(29.0),
                     inlet: Ok(33.0),
                     port_error: None,
                 },
+                // Recording sample #2 (00:03)
                 KapokSnapshot {
                     et: Ok(150.0),
                     bt: Ok(132.5),
                     inlet: Ok(210.0),
+                    port_error: None,
+                },
+                // Connected poll after Stop (+3s)
+                KapokSnapshot {
+                    et: Ok(140.0),
+                    bt: Ok(125.0),
+                    inlet: Ok(190.0),
                     port_error: None,
                 },
             ]),
@@ -1754,9 +2155,26 @@ mod tests {
         })
         .unwrap();
 
-        // 2. Start Roast -> clock starts at 00:00 ("Elapsed") and ticks every second.
+        // 2. Click On -> Connected: temperatures poll on right, while Roast Time stays 00:00 ("Ready").
         cx.update_window(handle.into(), |_, window, cx| {
-            window.click("toggle-roast", cx);
+            window.click("on-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-time-value").value(), Some("00:00"));
+            assert_eq!(window.find("roast-time-sub").value(), Some("Ready"));
+            assert_eq!(
+                window.find(("channel-value", 1usize)).value(),
+                Some("27.0 °C")
+            );
+
+            // 3. Click Start -> Recording: clock starts at 00:00 ("Elapsed") and ticks every second.
+            window.click("start-button", cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -1788,22 +2206,27 @@ mod tests {
         })
         .unwrap();
 
-        // 3. Stop Roast -> preserves final roast time ("00:03", "Stopped") while stopped.
+        // 4. Click Stop -> returns to Connected: preserves final roast time ("00:03", "Stopped")
+        //    while temperature readings keep polling.
         cx.update_window(handle.into(), |_, window, cx| {
-            window.click("toggle-roast", cx);
+            window.click("stop-button", cx);
         })
         .unwrap();
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.executor().advance_clock(Duration::from_secs(3));
         cx.run_until_parked();
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(window.find("roast-time-value").value(), Some("00:03"));
             assert_eq!(window.find("roast-time-sub").value(), Some("Stopped"));
+            assert_eq!(
+                window.find(("channel-value", 1usize)).value(),
+                Some("140.0 °C")
+            );
 
-            // 4. Starting a new roast resets roast time back to 00:00.
-            window.click("toggle-roast", cx);
+            // 5. Clicking Start in Connected starts a new recording and resets Roast Time to 00:00.
+            window.click("start-button", cx);
         })
         .unwrap();
         cx.run_until_parked();
