@@ -14,17 +14,148 @@ use gpui_kit::*;
 use crate::channel_accent;
 use crate::kapok::{KapokChannel, KapokSnapshot};
 
-const MIN_TIME_AXIS_SECS: f64 = 60.0;
-const DEFAULT_TEMP_MIN_C: f64 = 0.0;
-const DEFAULT_TEMP_MAX_C: f64 = 300.0;
-const TEMP_STEP_C: f64 = 50.0;
-const X_TICK_COUNT: usize = 5;
+pub(crate) const DEFAULT_X_MIN_MINS: f64 = -1.0;
+pub(crate) const DEFAULT_X_MAX_MINS: f64 = 15.0;
+pub(crate) const DEFAULT_Y_MIN_C: f64 = 0.0;
+pub(crate) const DEFAULT_Y_MAX_C: f64 = 380.0;
+
+const SECS_PER_MIN: f64 = 60.0;
+const MIN_X_SPAN_SECS: f64 = 1.0;
+const MIN_Y_SPAN_C: f64 = 0.1;
 
 const MIN_Y_AXIS_GUTTER: f32 = 36.0;
 const PLOT_TOP_PAD: f32 = 10.0;
 const PLOT_RIGHT_PAD: f32 = 16.0;
 const HOVER_DOT_SIZE: Pixels = px(8.0);
 const HOVER_HALO_SIZE: Pixels = px(18.0);
+
+/// User-configurable X-axis (roast time in minutes) and Y-axis (temperature in °C) ranges.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ChartAxisConfig {
+    pub x_min_mins: f64,
+    pub x_max_mins: f64,
+    pub y_min_c: f64,
+    pub y_max_c: f64,
+}
+
+impl Default for ChartAxisConfig {
+    fn default() -> Self {
+        Self {
+            x_min_mins: DEFAULT_X_MIN_MINS,
+            x_max_mins: DEFAULT_X_MAX_MINS,
+            y_min_c: DEFAULT_Y_MIN_C,
+            y_max_c: DEFAULT_Y_MAX_C,
+        }
+    }
+}
+
+impl ChartAxisConfig {
+    pub(crate) fn from_inputs(
+        x_min_str: &str,
+        x_max_str: &str,
+        y_min_str: &str,
+        y_max_str: &str,
+    ) -> Result<Self, String> {
+        let parse_finite = |raw: &str, label: &str| -> Result<f64, String> {
+            raw.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("Enter a valid number for {label}."))
+        };
+
+        let candidate = Self {
+            x_min_mins: parse_finite(x_min_str, "X-axis minimum (minutes)")?,
+            x_max_mins: parse_finite(x_max_str, "X-axis maximum (minutes)")?,
+            y_min_c: parse_finite(y_min_str, "Y-axis minimum (°C)")?,
+            y_max_c: parse_finite(y_max_str, "Y-axis maximum (°C)")?,
+        };
+        candidate.validate()
+    }
+
+    pub(crate) fn validate(self) -> Result<Self, String> {
+        let x_min_secs = self.x_min_mins * SECS_PER_MIN;
+        let x_max_secs = self.x_max_mins * SECS_PER_MIN;
+        if !self.x_min_mins.is_finite()
+            || !self.x_max_mins.is_finite()
+            || !x_min_secs.is_finite()
+            || !x_max_secs.is_finite()
+        {
+            return Err("X-axis range must be finite.".to_string());
+        }
+        if self.x_max_mins <= self.x_min_mins {
+            return Err("X-axis minimum must be less than maximum.".to_string());
+        }
+        if (x_max_secs - x_min_secs) < MIN_X_SPAN_SECS {
+            return Err("X-axis span must be at least 1 second.".to_string());
+        }
+
+        if !self.y_min_c.is_finite() || !self.y_max_c.is_finite() {
+            return Err("Y-axis range must be finite.".to_string());
+        }
+        if self.y_max_c <= self.y_min_c {
+            return Err("Y-axis minimum must be less than maximum.".to_string());
+        }
+        if (self.y_max_c - self.y_min_c) < MIN_Y_SPAN_C {
+            return Err("Y-axis span must be at least 0.1 °C.".to_string());
+        }
+
+        Ok(self)
+    }
+
+    pub(crate) fn x_domain_secs(self) -> (f64, f64) {
+        if self.validate().is_ok() {
+            (
+                self.x_min_mins * SECS_PER_MIN,
+                self.x_max_mins * SECS_PER_MIN,
+            )
+        } else {
+            (
+                DEFAULT_X_MIN_MINS * SECS_PER_MIN,
+                DEFAULT_X_MAX_MINS * SECS_PER_MIN,
+            )
+        }
+    }
+
+    pub(crate) fn y_domain_c(self) -> (f64, f64) {
+        if self.validate().is_ok() {
+            (self.y_min_c, self.y_max_c)
+        } else {
+            (DEFAULT_Y_MIN_C, DEFAULT_Y_MAX_C)
+        }
+    }
+
+    pub(crate) fn summary_text(self) -> String {
+        format!(
+            "X: {} to {} min · Y: {} to {} °C",
+            format_minutes_value(self.x_min_mins),
+            format_minutes_value(self.x_max_mins),
+            format_temp_value(self.y_min_c),
+            format_temp_value(self.y_max_c),
+        )
+    }
+}
+
+/// Formats a minutes value cleanly for inputs and summaries (e.g. `-1.0`, `15.0`, `2.25`).
+pub(crate) fn format_minutes_value(mins: f64) -> String {
+    let normalized = if mins.abs() < 1e-9 { 0.0 } else { mins };
+    if ((normalized * 10.0) - (normalized * 10.0).round()).abs() < 1e-6 {
+        format!("{normalized:.1}")
+    } else {
+        let formatted = format!("{normalized:.2}");
+        formatted.trim_end_matches('0').to_string()
+    }
+}
+
+/// Formats a temperature bound cleanly for inputs and summaries (e.g. `0`, `300`, `225.5`).
+pub(crate) fn format_temp_value(temp_c: f64) -> String {
+    let normalized = if temp_c.abs() < 1e-9 { 0.0 } else { temp_c };
+    if (normalized - normalized.round()).abs() < 1e-6 {
+        format!("{normalized:.0}")
+    } else {
+        format!("{normalized:.1}")
+    }
+}
 
 /// A single timestamped 3-channel temperature sample recorded during a roast.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,92 +191,98 @@ impl RoastSample {
     }
 }
 
-/// Formats elapsed roast seconds as `MM:SS` for the X-axis and hover tooltip.
+/// Formats roast seconds (including negative pre-charge seconds) as `MM:SS` or `-MM:SS`.
 pub(crate) fn format_roast_time(seconds: f64) -> String {
-    let total_secs = if seconds.is_finite() && seconds > 0.0 {
-        seconds.round() as u64
+    if !seconds.is_finite() {
+        return "00:00".to_string();
+    }
+    let rounded = seconds.round() as i64;
+    let abs_secs = rounded.unsigned_abs();
+    let mins = abs_secs / 60;
+    let secs = abs_secs % 60;
+    if rounded < 0 {
+        format!("-{mins:02}:{secs:02}")
     } else {
-        0
-    };
-    let mins = total_secs / 60;
-    let secs = total_secs % 60;
-    format!("{mins:02}:{secs:02}")
+        format!("{mins:02}:{secs:02}")
+    }
 }
 
 /// Formats a temperature tick on the Y-axis.
 pub(crate) fn format_temp_tick(temp_c: f64) -> SharedString {
-    format!("{temp_c:.0}°").into()
-}
-
-/// Selects a clean X-axis upper bound (in seconds) divisible into 4 whole-second intervals.
-pub(crate) fn compute_time_axis_max(samples: &[RoastSample]) -> f64 {
-    let max_elapsed = samples
-        .iter()
-        .map(|s| s.elapsed_secs)
-        .filter(|t| t.is_finite())
-        .fold(0.0_f64, f64::max);
-
-    for horizon in [MIN_TIME_AXIS_SECS, 120.0, 240.0, 480.0, 720.0] {
-        if max_elapsed <= horizon {
-            return horizon;
-        }
-    }
-
-    (max_elapsed / 240.0).ceil() * 240.0
-}
-
-/// Evenly spaced X-axis tick values (in seconds) across `0..=x_max`.
-pub(crate) fn time_axis_ticks(x_max: f64) -> [f64; X_TICK_COUNT] {
-    let x_max = x_max.max(MIN_TIME_AXIS_SECS);
-    [
-        0.0,
-        x_max * 0.25,
-        x_max * 0.5,
-        x_max * 0.75,
-        x_max,
-    ]
-}
-
-/// Computes the `(min_c, max_c)` Y-axis temperature domain, defaulting to `0..=300 °C`
-/// and expanding in 50 °C increments if readings go below 0 °C or near/above 300 °C.
-pub(crate) fn compute_temp_axis_domain(samples: &[RoastSample]) -> (f64, f64) {
-    let mut min_seen = f64::INFINITY;
-    let mut max_seen = f64::NEG_INFINITY;
-
-    for sample in samples {
-        for ch in KapokChannel::ALL {
-            if let Some(temp) = sample.reading(ch).filter(|v| v.is_finite()) {
-                min_seen = min_seen.min(temp);
-                max_seen = max_seen.max(temp);
-            }
-        }
-    }
-
-    if !min_seen.is_finite() || !max_seen.is_finite() {
-        return (DEFAULT_TEMP_MIN_C, DEFAULT_TEMP_MAX_C);
-    }
-
-    let mut y_min = if min_seen < DEFAULT_TEMP_MIN_C {
-        (min_seen / TEMP_STEP_C).floor() * TEMP_STEP_C
+    let normalized = if temp_c.abs() < 1e-9 { 0.0 } else { temp_c };
+    if (normalized - normalized.round()).abs() < 1e-6 {
+        format!("{normalized:.0}°").into()
+    } else if ((normalized * 10.0) - (normalized * 10.0).round()).abs() < 1e-6 {
+        format!("{normalized:.1}°").into()
     } else {
-        DEFAULT_TEMP_MIN_C
-    };
-    let mut y_max = (max_seen.max(DEFAULT_TEMP_MAX_C) / TEMP_STEP_C).ceil() * TEMP_STEP_C;
-
-    if (y_max - y_min) > 400.0 {
-        y_min = (y_min / 100.0).floor() * 100.0;
-        y_max = (y_max / 100.0).ceil() * 100.0;
+        format!("{normalized:.2}°").into()
     }
-
-    (y_min, y_max)
 }
 
-/// Evenly spaced Y-axis temperature tick values from `y_min` to `y_max`.
+/// Clean round X-axis tick values (in seconds) across `x_min_secs..=x_max_secs`.
+pub(crate) fn time_axis_ticks(x_min_secs: f64, x_max_secs: f64) -> Vec<f64> {
+    if !x_min_secs.is_finite() || !x_max_secs.is_finite() || x_max_secs <= x_min_secs {
+        return vec![0.0, 180.0, 360.0, 540.0, 720.0, 900.0];
+    }
+    let span = x_max_secs - x_min_secs;
+    const NICE_TIME_STEPS: [f64; 14] = [
+        1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 180.0, 300.0, 600.0, 900.0, 1800.0, 3600.0,
+    ];
+    let step = NICE_TIME_STEPS
+        .into_iter()
+        .find(|&s| span / s <= 6.0)
+        .unwrap_or_else(|| ((span / 5.0) / 3600.0).ceil().max(1.0) * 3600.0);
+
+    let first_idx = ((x_min_secs - 1e-9) / step).ceil() as i64;
+    let last_idx = ((x_max_secs + 1e-9) / step).floor() as i64;
+
+    let ticks: Vec<f64> = (first_idx..=last_idx)
+        .map(|i| {
+            let v = i as f64 * step;
+            if v.abs() < 1e-9 { 0.0 } else { v }
+        })
+        .collect();
+
+    if ticks.len() >= 2 {
+        ticks
+    } else {
+        vec![x_min_secs, (x_min_secs + x_max_secs) * 0.5, x_max_secs]
+    }
+}
+
+/// Selects a clean Y-axis temperature tick step across `y_min..=y_max`.
+fn temp_axis_step(y_min: f64, y_max: f64) -> f64 {
+    let span = (y_max - y_min).abs().max(MIN_Y_SPAN_C);
+    const NICE_TEMP_STEPS: [f64; 13] = [
+        0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0,
+    ];
+    NICE_TEMP_STEPS
+        .into_iter()
+        .find(|&s| span / s <= 7.0)
+        .unwrap_or_else(|| ((span / 6.0) / 1000.0).ceil().max(1.0) * 1000.0)
+}
+
+/// Clean round Y-axis temperature tick values from `y_min` to `y_max`.
 pub(crate) fn temp_axis_ticks(y_min: f64, y_max: f64) -> Vec<f64> {
-    let span = (y_max - y_min).max(TEMP_STEP_C);
-    let step = if span <= 400.0 { TEMP_STEP_C } else { 100.0 };
-    let count = ((span / step).round() as usize).max(1);
-    (0..=count).map(|i| y_min + step * i as f64).collect()
+    if !y_min.is_finite() || !y_max.is_finite() || y_max <= y_min {
+        return vec![0.0, 50.0, 100.0, 150.0, 200.0, 250.0, 300.0];
+    }
+    let step = temp_axis_step(y_min, y_max);
+    let first_idx = ((y_min - 1e-9) / step).ceil() as i64;
+    let last_idx = ((y_max + 1e-9) / step).floor() as i64;
+
+    let ticks: Vec<f64> = (first_idx..=last_idx)
+        .map(|i| {
+            let v = i as f64 * step;
+            if v.abs() < 1e-9 { 0.0 } else { v }
+        })
+        .collect();
+
+    if ticks.len() >= 2 {
+        ticks
+    } else {
+        vec![y_min, (y_min + y_max) * 0.5, y_max]
+    }
 }
 
 /// Splits a channel's valid readings into contiguous `(elapsed_secs, temp_c)` segments
@@ -181,6 +318,7 @@ struct PlotGeometry {
     plot_right: f32,
     plot_top: f32,
     plot_bottom: f32,
+    x_min: f64,
     x_max: f64,
     y_min: f64,
     y_max: f64,
@@ -189,7 +327,7 @@ struct PlotGeometry {
 }
 
 impl PlotGeometry {
-    fn compute(bounds: Bounds<Pixels>, y_gutter: f32, samples: &[RoastSample]) -> Option<Self> {
+    fn compute(bounds: Bounds<Pixels>, y_gutter: f32, axis_config: ChartAxisConfig) -> Option<Self> {
         let total_w = bounds.size.width.as_f32();
         let total_h = bounds.size.height.as_f32();
         let x_gutter = axis_gutter(px(TEXT_SIZE)) + 2.0;
@@ -203,10 +341,10 @@ impl PlotGeometry {
             return None;
         }
 
-        let x_max = compute_time_axis_max(samples);
-        let (y_min, y_max) = compute_temp_axis_domain(samples);
+        let (x_min, x_max) = axis_config.x_domain_secs();
+        let (y_min, y_max) = axis_config.y_domain_c();
 
-        let x_scale = ScaleLinear::new([0.0, x_max], [plot_left, plot_right]);
+        let x_scale = ScaleLinear::new([x_min, x_max], [plot_left, plot_right]);
         let y_scale = ScaleLinear::new([y_min, y_max], [plot_bottom, plot_top]);
 
         Some(Self {
@@ -214,6 +352,7 @@ impl PlotGeometry {
             plot_right,
             plot_top,
             plot_bottom,
+            x_min,
             x_max,
             y_min,
             y_max,
@@ -241,13 +380,15 @@ impl PlotGeometry {
 /// Interactive multi-series GPUI plot rendering ET, BT, and Inlet temperatures vs. roast time.
 pub(crate) struct RoastProfilePlot {
     samples: Vec<RoastSample>,
+    axis_config: ChartAxisConfig,
     y_label_gutter: f32,
 }
 
 impl RoastProfilePlot {
-    pub(crate) fn new(samples: Vec<RoastSample>) -> Self {
+    pub(crate) fn new(samples: Vec<RoastSample>, axis_config: ChartAxisConfig) -> Self {
         Self {
             samples,
+            axis_config,
             y_label_gutter: MIN_Y_AXIS_GUTTER,
         }
     }
@@ -272,7 +413,7 @@ impl Plot for RoastProfilePlot {
         window: &mut Window,
         _cx: &mut App,
     ) -> Vec<AnyElement> {
-        let (y_min, y_max) = compute_temp_axis_domain(&self.samples);
+        let (y_min, y_max) = self.axis_config.y_domain_c();
         self.y_label_gutter = temp_axis_ticks(y_min, y_max)
             .into_iter()
             .map(format_temp_tick)
@@ -282,25 +423,27 @@ impl Plot for RoastProfilePlot {
     }
 
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        let Some(geom) = PlotGeometry::compute(bounds, self.y_label_gutter, &self.samples) else {
+        let Some(geom) = PlotGeometry::compute(bounds, self.y_label_gutter, self.axis_config)
+        else {
             return;
         };
 
         let plot_rect = geom.plot_bounds(bounds);
-        let x_ticks = time_axis_ticks(geom.x_max);
+        let x_ticks = time_axis_ticks(geom.x_min, geom.x_max);
         let y_ticks = temp_axis_ticks(geom.y_min, geom.y_max);
 
-        // 1. Dashed interior grid lines at X (time) and Y (temperature) ticks.
+        // 1. Dashed interior grid lines at X (time) and Y (temperature) ticks,
+        //    omitting ticks that sit directly on top of the solid left/bottom axis lines.
         let x_grid: Vec<Pixels> = x_ticks
             .iter()
-            .skip(1)
             .filter_map(|t| geom.x_scale.tick(t))
+            .filter(|&x_px| (x_px - geom.plot_left).abs() > 0.5)
             .map(|x_px| px(x_px - geom.plot_left))
             .collect();
         let y_grid: Vec<Pixels> = y_ticks
             .iter()
-            .skip(1)
             .filter_map(|temp| geom.y_scale.tick(temp))
+            .filter(|&y_px| (y_px - geom.plot_bottom).abs() > 0.5)
             .map(|y_px| px(y_px - geom.plot_top))
             .collect();
 
@@ -315,11 +458,12 @@ impl Plot for RoastProfilePlot {
         let muted = cx.theme().muted_foreground;
         let x_labels: Vec<AxisText> = x_ticks
             .iter()
-            .enumerate()
-            .filter_map(|(idx, &secs)| {
+            .filter_map(|&secs| {
                 let x_px = geom.x_scale.tick(&secs)?;
-                let align = if idx + 1 == x_ticks.len() {
+                let align = if (geom.plot_right - x_px) < 16.0 {
                     TextAlign::Right
+                } else if (x_px - geom.plot_left) < 16.0 {
+                    TextAlign::Left
                 } else {
                     TextAlign::Center
                 };
@@ -356,14 +500,14 @@ impl Plot for RoastProfilePlot {
             .collect();
         PlotLabel::new(y_labels).paint(&bounds, window, cx);
 
-        // 3. Multi-channel temperature curves (ET, BT, Inlet).
+        // 3. Multi-channel temperature curves (ET, BT, Inlet), clipped to the plot frame.
         let show_dots = self.samples.len() <= 80;
         let dot_size = if self.samples.len() <= 30 {
             px(6.0)
         } else {
             px(4.5)
         };
-        let bleed = px(4.0);
+        let bleed = px(1.0);
         let clip_mask = ContentMask {
             bounds: Bounds::from_corners(
                 plot_rect.origin - point(bleed, bleed),
@@ -430,7 +574,7 @@ impl Plot for RoastProfilePlot {
         if self.samples.is_empty() {
             return None;
         }
-        let geom = PlotGeometry::compute(bounds, self.y_label_gutter, &self.samples)?;
+        let geom = PlotGeometry::compute(bounds, self.y_label_gutter, self.axis_config)?;
         let px_x = position.x.as_f32();
         let px_y = position.y.as_f32();
 
@@ -443,12 +587,13 @@ impl Plot for RoastProfilePlot {
         }
 
         let ratio = ((px_x - geom.plot_left) / geom.plot_width()).clamp(0.0, 1.0) as f64;
-        let target_secs = ratio * geom.x_max;
+        let target_secs = geom.x_min + ratio * (geom.x_max - geom.x_min);
 
         let (nearest_ix, sample) = self
             .samples
             .iter()
             .enumerate()
+            .filter(|(_, s)| s.elapsed_secs >= geom.x_min && s.elapsed_secs <= geom.x_max)
             .min_by(|(_, a), (_, b)| {
                 (a.elapsed_secs - target_secs)
                     .abs()
@@ -460,6 +605,9 @@ impl Plot for RoastProfilePlot {
             .into_iter()
             .filter_map(|ch| {
                 let temp = sample.reading(ch)?;
+                if temp < geom.y_min || temp > geom.y_max {
+                    return None;
+                }
                 let y = geom.y_scale.tick(&temp)?;
                 Some(point(px(sample_x), px(y)))
             })
@@ -481,12 +629,18 @@ impl Plot for RoastProfilePlot {
         cx: &mut App,
     ) -> Option<AnyElement> {
         let sample = self.samples.get(state.index)?;
-        let geom = PlotGeometry::compute(bounds, self.y_label_gutter, &self.samples)?;
+        let geom = PlotGeometry::compute(bounds, self.y_label_gutter, self.axis_config)?;
+        if sample.elapsed_secs < geom.x_min || sample.elapsed_secs > geom.x_max {
+            return None;
+        }
 
         let dots: Vec<Dot> = KapokChannel::ALL
             .into_iter()
             .filter_map(|ch| {
                 let temp = sample.reading(ch)?;
+                if temp < geom.y_min || temp > geom.y_max {
+                    return None;
+                }
                 let x = geom.x_scale.tick(&sample.elapsed_secs)?;
                 let y = geom.y_scale.tick(&temp)?;
                 let accent = channel_accent(ch, cx);
@@ -525,42 +679,69 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
-    fn formats_roast_time_mm_ss() {
-        assert_eq!(format_roast_time(-5.0), "00:00");
+    fn formats_roast_time_mm_ss_including_negative_pre_charge_minutes() {
+        assert_eq!(format_roast_time(-60.0), "-01:00");
+        assert_eq!(format_roast_time(-5.0), "-00:05");
+        assert_eq!(format_roast_time(-0.4), "00:00");
         assert_eq!(format_roast_time(0.0), "00:00");
         assert_eq!(format_roast_time(3.0), "00:03");
         assert_eq!(format_roast_time(59.6), "01:00");
         assert_eq!(format_roast_time(90.0), "01:30");
         assert_eq!(format_roast_time(600.0), "10:00");
         assert_eq!(format_roast_time(754.0), "12:34");
+        assert_eq!(format_roast_time(900.0), "15:00");
+        assert_eq!(format_roast_time(f64::NAN), "00:00");
     }
 
     #[::core::prelude::v1::test]
-    fn scales_time_and_temperature_domains_cleanly() {
-        assert_eq!(compute_time_axis_max(&[]), 60.0);
-        assert_eq!(time_axis_ticks(60.0), [0.0, 15.0, 30.0, 45.0, 60.0]);
-        assert_eq!(compute_temp_axis_domain(&[]), (0.0, 300.0));
+    fn default_axis_config_uses_minus_one_to_fifteen_minutes_and_validates_inputs() {
+        let default_cfg = ChartAxisConfig::default();
+        assert_eq!(default_cfg.x_min_mins, -1.0);
+        assert_eq!(default_cfg.x_max_mins, 15.0);
+        assert_eq!(default_cfg.y_min_c, 0.0);
+        assert_eq!(default_cfg.y_max_c, 300.0);
+        assert_eq!(default_cfg.x_domain_secs(), (-60.0, 900.0));
+        assert_eq!(default_cfg.y_domain_c(), (0.0, 300.0));
+        assert_eq!(
+            default_cfg.summary_text(),
+            "X: -1.0 to 15.0 min · Y: 0 to 300 °C"
+        );
+
+        assert_eq!(
+            ChartAxisConfig::from_inputs(" -2.5 ", " 12 ", " 50 ", " 250 "),
+            Ok(ChartAxisConfig {
+                x_min_mins: -2.5,
+                x_max_mins: 12.0,
+                y_min_c: 50.0,
+                y_max_c: 250.0,
+            })
+        );
+        assert!(ChartAxisConfig::from_inputs("15", "-1", "0", "300").is_err());
+        assert!(ChartAxisConfig::from_inputs("5", "5", "0", "300").is_err());
+        assert!(ChartAxisConfig::from_inputs("-1", "15", "200", "100").is_err());
+        assert!(ChartAxisConfig::from_inputs("abc", "15", "0", "300").is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn generates_clean_ticks_for_default_and_custom_axis_ranges() {
+        // Default -1.0..=15.0 min (-60..=900s) yields clean 3-minute ticks hitting 00:00..=15:00.
+        assert_eq!(
+            time_axis_ticks(-60.0, 900.0),
+            vec![0.0, 180.0, 360.0, 540.0, 720.0, 900.0]
+        );
+        // Custom -2.0..=10.0 min (-120..=600s) yields 2-minute ticks including -02:00 and 00:00.
+        assert_eq!(
+            time_axis_ticks(-120.0, 600.0),
+            vec![-120.0, 0.0, 120.0, 240.0, 360.0, 480.0, 600.0]
+        );
         assert_eq!(
             temp_axis_ticks(0.0, 300.0),
             vec![0.0, 50.0, 100.0, 150.0, 200.0, 250.0, 300.0]
         );
-
-        let samples = [
-            RoastSample {
-                elapsed_secs: 0.0,
-                et: Some(28.5),
-                bt: Some(-12.0),
-                inlet: Some(31.0),
-            },
-            RoastSample {
-                elapsed_secs: 150.0,
-                et: Some(215.0),
-                bt: Some(198.0),
-                inlet: Some(312.0),
-            },
-        ];
-        assert_eq!(compute_time_axis_max(&samples), 240.0);
-        assert_eq!(compute_temp_axis_domain(&samples), (-50.0, 350.0));
+        assert_eq!(
+            temp_axis_ticks(50.0, 250.0),
+            vec![50.0, 100.0, 150.0, 200.0, 250.0]
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -600,45 +781,47 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn plot_geometry_maps_roast_time_to_x_and_temperature_to_y() {
-        let samples = [
-            RoastSample {
-                elapsed_secs: 0.0,
-                et: Some(0.0),
-                bt: Some(150.0),
-                inlet: Some(300.0),
-            },
-            RoastSample {
-                elapsed_secs: 30.0,
-                et: Some(150.0),
-                bt: Some(150.0),
-                inlet: Some(300.0),
-            },
-            RoastSample {
-                elapsed_secs: 60.0,
-                et: Some(300.0),
-                bt: Some(200.0),
-                inlet: Some(300.0),
-            },
-        ];
-
+    fn plot_geometry_maps_default_and_custom_axis_ranges_accurately() {
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(452.0), px(330.0)));
-        let geom = PlotGeometry::compute(bounds, 36.0, &samples).expect("valid plot geometry");
 
-        // X-axis increases monotonically from left (t=0s) to right (t=60s).
-        let x0 = geom.x_scale.tick(&0.0).unwrap();
-        let x30 = geom.x_scale.tick(&30.0).unwrap();
-        let x60 = geom.x_scale.tick(&60.0).unwrap();
-        assert!((x0 - geom.plot_left).abs() < 1e-3);
-        assert!((x30 - (geom.plot_left + geom.plot_width() * 0.5)).abs() < 1e-3);
-        assert!((x60 - geom.plot_right).abs() < 1e-3);
+        // Default config: X = -1.0..=15.0 min (-60..=900s), Y = 0..=300 °C.
+        let default_geom =
+            PlotGeometry::compute(bounds, 36.0, ChartAxisConfig::default()).expect("valid geom");
+        let x_minus_60 = default_geom.x_scale.tick(&-60.0).unwrap();
+        let x_zero = default_geom.x_scale.tick(&0.0).unwrap();
+        let x_900 = default_geom.x_scale.tick(&900.0).unwrap();
+        assert!((x_minus_60 - default_geom.plot_left).abs() < 1e-3);
+        assert!(
+            (x_zero - (default_geom.plot_left + default_geom.plot_width() / 16.0)).abs() < 1e-3
+        );
+        assert!((x_900 - default_geom.plot_right).abs() < 1e-3);
 
-        // Y-axis increases upward from bottom (0 °C) to top (300 °C).
-        let y0 = geom.y_scale.tick(&0.0).unwrap();
-        let y150 = geom.y_scale.tick(&150.0).unwrap();
-        let y300 = geom.y_scale.tick(&300.0).unwrap();
-        assert!((y0 - geom.plot_bottom).abs() < 1e-3);
-        assert!((y150 - (geom.plot_top + geom.plot_height() * 0.5)).abs() < 1e-3);
-        assert!((y300 - geom.plot_top).abs() < 1e-3);
+        let y0 = default_geom.y_scale.tick(&0.0).unwrap();
+        let y150 = default_geom.y_scale.tick(&150.0).unwrap();
+        let y300 = default_geom.y_scale.tick(&300.0).unwrap();
+        assert!((y0 - default_geom.plot_bottom).abs() < 1e-3);
+        assert!((y150 - (default_geom.plot_top + default_geom.plot_height() * 0.5)).abs() < 1e-3);
+        assert!((y300 - default_geom.plot_top).abs() < 1e-3);
+
+        // Custom config: X = 0.0..=10.0 min (0..=600s), Y = 100..=200 °C.
+        let custom_geom = PlotGeometry::compute(
+            bounds,
+            36.0,
+            ChartAxisConfig {
+                x_min_mins: 0.0,
+                x_max_mins: 10.0,
+                y_min_c: 100.0,
+                y_max_c: 200.0,
+            },
+        )
+        .expect("valid custom geom");
+        assert!((custom_geom.x_scale.tick(&300.0).unwrap()
+            - (custom_geom.plot_left + custom_geom.plot_width() * 0.5))
+            .abs()
+            < 1e-3);
+        assert!((custom_geom.y_scale.tick(&150.0).unwrap()
+            - (custom_geom.plot_top + custom_geom.plot_height() * 0.5))
+            .abs()
+            < 1e-3);
     }
 }
