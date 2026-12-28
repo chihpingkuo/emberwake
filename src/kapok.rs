@@ -11,7 +11,7 @@ pub const DEFAULT_PORT_NAME: &str = "COM3";
 /// Serial parameters from `doc/kapok_501_modbus_specs.txt`: 9600, 8, N, 1.
 pub const BAUD_RATE: u32 = 9600;
 
-/// Polling cadence after "Start Roast" is clicked.
+/// Polling cadence in the `Connected` and `Recording` states.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Modbus function code 03H: Read Holding Registers.

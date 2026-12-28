@@ -160,7 +160,7 @@ pub(crate) fn format_temp_value(temp_c: f64) -> String {
 /// A single timestamped 3-channel temperature sample recorded during a roast.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct RoastSample {
-    /// Elapsed roast time in seconds since "Start Roast" was clicked (`0.0`, `3.0`, `6.0`, ...).
+    /// Elapsed roast time in seconds since "Start" was clicked (`0.0`, `3.0`, `6.0`, ...).
     pub elapsed_secs: f64,
     pub et: Option<f64>,
     pub bt: Option<f64>,
