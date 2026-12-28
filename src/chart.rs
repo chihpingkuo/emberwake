@@ -698,13 +698,13 @@ mod tests {
         let default_cfg = ChartAxisConfig::default();
         assert_eq!(default_cfg.x_min_mins, -1.0);
         assert_eq!(default_cfg.x_max_mins, 15.0);
-        assert_eq!(default_cfg.y_min_c, 0.0);
-        assert_eq!(default_cfg.y_max_c, 300.0);
+        assert_eq!(default_cfg.y_min_c, DEFAULT_Y_MIN_C);
+        assert_eq!(default_cfg.y_max_c, DEFAULT_Y_MAX_C);
         assert_eq!(default_cfg.x_domain_secs(), (-60.0, 900.0));
-        assert_eq!(default_cfg.y_domain_c(), (0.0, 300.0));
+        assert_eq!(default_cfg.y_domain_c(), (DEFAULT_Y_MIN_C, DEFAULT_Y_MAX_C));
         assert_eq!(
             default_cfg.summary_text(),
-            "X: -1.0 to 15.0 min · Y: 0 to 300 °C"
+            "X: -1.0 to 15.0 min · Y: 0 to 380 °C"
         );
 
         assert_eq!(
@@ -796,12 +796,15 @@ mod tests {
         );
         assert!((x_900 - default_geom.plot_right).abs() < 1e-3);
 
-        let y0 = default_geom.y_scale.tick(&0.0).unwrap();
-        let y150 = default_geom.y_scale.tick(&150.0).unwrap();
-        let y300 = default_geom.y_scale.tick(&300.0).unwrap();
-        assert!((y0 - default_geom.plot_bottom).abs() < 1e-3);
-        assert!((y150 - (default_geom.plot_top + default_geom.plot_height() * 0.5)).abs() < 1e-3);
-        assert!((y300 - default_geom.plot_top).abs() < 1e-3);
+        let y_min = default_geom.y_scale.tick(&DEFAULT_Y_MIN_C).unwrap();
+        let y_mid = default_geom
+            .y_scale
+            .tick(&((DEFAULT_Y_MIN_C + DEFAULT_Y_MAX_C) * 0.5))
+            .unwrap();
+        let y_max = default_geom.y_scale.tick(&DEFAULT_Y_MAX_C).unwrap();
+        assert!((y_min - default_geom.plot_bottom).abs() < 1e-3);
+        assert!((y_mid - (default_geom.plot_top + default_geom.plot_height() * 0.5)).abs() < 1e-3);
+        assert!((y_max - default_geom.plot_top).abs() < 1e-3);
 
         // Custom config: X = 0.0..=10.0 min (0..=600s), Y = 100..=200 °C.
         let custom_geom = PlotGeometry::compute(
