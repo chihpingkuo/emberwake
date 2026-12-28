@@ -1,24 +1,50 @@
 mod chart;
 mod kapok;
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::component::{
-    ActiveTheme, Sizable, Size, StyledExt,
+    ActiveTheme, GlobalState, Sizable, Size, StyledExt, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants},
+    dialog::DialogFooter,
     h_flex,
+    input::{InputEvent, InputState, NumberInput},
     label::Label,
+    menu::AppMenuBar,
     tag::Tag,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::chart::{RoastProfilePlot, RoastSample, format_roast_time};
+use crate::chart::{
+    ChartAxisConfig, RoastProfilePlot, RoastSample, format_minutes_value, format_roast_time,
+    format_temp_value,
+};
 use crate::kapok::{
     BAUD_RATE, DEFAULT_PORT_NAME, KapokChannel, KapokSerialReader, KapokSnapshot, POLL_INTERVAL,
     TemperatureSource,
 };
+
+actions!(emberwake, [OpenAxisConfig]);
+
+pub(crate) const CONFIG_MENU_LABEL: &str = "Config";
+pub(crate) const AXIS_CONFIG_MENU_ITEM_LABEL: &str = "Chart Axis Range...";
+pub(crate) const AXIS_CONFIG_DIALOG_TITLE: &str = "Chart Axis Range";
+
+fn build_app_menus() -> Vec<Menu> {
+    vec![Menu::new(CONFIG_MENU_LABEL).items([MenuItem::action(
+        AXIS_CONFIG_MENU_ITEM_LABEL,
+        OpenAxisConfig,
+    )])]
+}
+
+fn configure_app_menus(cx: &mut App) {
+    let owned: Vec<OwnedMenu> = build_app_menus().into_iter().map(Menu::owned).collect();
+    GlobalState::global_mut(cx).set_app_menus(owned);
+    cx.set_menus(build_app_menus());
+}
 
 /// Returns the consistent theme accent color for a thermocouple channel across cards and chart.
 pub(crate) fn channel_accent(channel: KapokChannel, cx: &App) -> Hsla {
@@ -48,7 +74,266 @@ pub(crate) fn format_channel_subtitle(
     }
 }
 
+struct AxisConfigForm {
+    emberwake: WeakEntity<Emberwake>,
+    x_min_input: Entity<InputState>,
+    x_max_input: Entity<InputState>,
+    y_min_input: Entity<InputState>,
+    y_max_input: Entity<InputState>,
+    error_message: Option<String>,
+    error_inputs: Option<[SharedString; 4]>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl AxisConfigForm {
+    fn new(
+        initial: ChartAxisConfig,
+        emberwake: WeakEntity<Emberwake>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let x_min_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(format_minutes_value(initial.x_min_mins))
+                .step(0.5)
+        });
+        let x_max_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(format_minutes_value(initial.x_max_mins))
+                .step(0.5)
+        });
+        let y_min_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(format_temp_value(initial.y_min_c))
+                .step(10.0)
+        });
+        let y_max_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(format_temp_value(initial.y_max_c))
+                .step(10.0)
+        });
+
+        let mut subscriptions = Vec::with_capacity(4);
+        for input in [&x_min_input, &x_max_input, &y_min_input, &y_max_input] {
+            subscriptions.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) && this.error_message.take().is_some() {
+                    this.error_inputs = None;
+                    cx.notify();
+                }
+            }));
+        }
+
+        Self {
+            emberwake,
+            x_min_input,
+            x_max_input,
+            y_min_input,
+            y_max_input,
+            error_message: None,
+            error_inputs: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn current_input_values(&self, cx: &App) -> [SharedString; 4] {
+        [
+            self.x_min_input.read(cx).value(),
+            self.x_max_input.read(cx).value(),
+            self.y_min_input.read(cx).value(),
+            self.y_max_input.read(cx).value(),
+        ]
+    }
+
+    fn try_apply(&mut self, cx: &mut Context<Self>) -> bool {
+        let values = self.current_input_values(cx);
+        match ChartAxisConfig::from_inputs(&values[0], &values[1], &values[2], &values[3]) {
+            Ok(config) => {
+                self.error_message = None;
+                self.error_inputs = None;
+                let _ = self.emberwake.update(cx, |app, cx| {
+                    app.set_axis_config(config, cx);
+                });
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+                self.error_inputs = Some(values);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn reset_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let defaults = ChartAxisConfig::default();
+        self.x_min_input.update(cx, |state, cx| {
+            state.set_value(format_minutes_value(defaults.x_min_mins), window, cx);
+        });
+        self.x_max_input.update(cx, |state, cx| {
+            state.set_value(format_minutes_value(defaults.x_max_mins), window, cx);
+        });
+        self.y_min_input.update(cx, |state, cx| {
+            state.set_value(format_temp_value(defaults.y_min_c), window, cx);
+        });
+        self.y_max_input.update(cx, |state, cx| {
+            state.set_value(format_temp_value(defaults.y_max_c), window, cx);
+        });
+        self.error_message = None;
+        self.error_inputs = None;
+        cx.notify();
+    }
+
+    fn render_bound_field(
+        field_id: &'static str,
+        label_id: &'static str,
+        label_text: &'static str,
+        a11y_label: &'static str,
+        unit_suffix: &'static str,
+        state: &Entity<InputState>,
+        cx: &App,
+    ) -> impl IntoElement {
+        v_flex()
+            .id(field_id)
+            .test_support()
+            .flex_1()
+            .gap_1()
+            .child(
+                Label::new(label_text)
+                    .id(label_id)
+                    .text_xs()
+                    .font_medium()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                NumberInput::new(state)
+                    .accessibility_label(a11y_label)
+                    .suffix(
+                        Label::new(unit_suffix)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+            )
+    }
+}
+
+impl Render for AxisConfigForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self
+            .error_inputs
+            .as_ref()
+            .is_some_and(|snapshot| *snapshot != self.current_input_values(cx))
+        {
+            self.error_message = None;
+            self.error_inputs = None;
+        }
+
+        v_flex()
+            .id("axis-config-panel")
+            .test_support()
+            .w_full()
+            .gap_4()
+            .child(
+                Label::new(
+                    "Set the visible time (minutes) and temperature (°C) bounds of the roast profile chart.",
+                )
+                .id("axis-config-description")
+                .text_xs()
+                .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_3()
+                    .gap_2()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().group_box)
+                    .child(
+                        Label::new("X-Axis · Roast Time (minutes)")
+                            .id("axis-config-x-heading")
+                            .text_xs()
+                            .font_semibold(),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .child(Self::render_bound_field(
+                                "x-min-field",
+                                "x-min-label",
+                                "Minimum",
+                                "X-Axis Min (minutes)",
+                                "min",
+                                &self.x_min_input,
+                                cx,
+                            ))
+                            .child(Self::render_bound_field(
+                                "x-max-field",
+                                "x-max-label",
+                                "Maximum",
+                                "X-Axis Max (minutes)",
+                                "min",
+                                &self.x_max_input,
+                                cx,
+                            )),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_3()
+                    .gap_2()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().group_box)
+                    .child(
+                        Label::new("Y-Axis · Temperature (°C)")
+                            .id("axis-config-y-heading")
+                            .text_xs()
+                            .font_semibold(),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .child(Self::render_bound_field(
+                                "y-min-field",
+                                "y-min-label",
+                                "Minimum",
+                                "Y-Axis Min (°C)",
+                                "°C",
+                                &self.y_min_input,
+                                cx,
+                            ))
+                            .child(Self::render_bound_field(
+                                "y-max-field",
+                                "y-max-label",
+                                "Maximum",
+                                "Y-Axis Max (°C)",
+                                "°C",
+                                &self.y_max_input,
+                                cx,
+                            )),
+                    ),
+            )
+            .when_some(self.error_message.clone(), |this, err| {
+                this.child(
+                    Label::new(err)
+                        .id("axis-config-error")
+                        .text_xs()
+                        .text_color(cx.theme().danger),
+                )
+            })
+    }
+}
+
 struct Emberwake {
+    focus_handle: FocusHandle,
+    menu_bar: Entity<AppMenuBar>,
+    axis_config: ChartAxisConfig,
     recording: bool,
     session_id: u64,
     sample_count: u64,
@@ -59,12 +344,18 @@ struct Emberwake {
 }
 
 impl Emberwake {
-    fn new() -> Self {
-        Self::with_source(Box::new(KapokSerialReader::com3()))
+    fn new(cx: &mut Context<Self>) -> Self {
+        Self::with_source(Box::new(KapokSerialReader::com3()), cx)
     }
 
-    fn with_source(source: Box<dyn TemperatureSource>) -> Self {
+    fn with_source(source: Box<dyn TemperatureSource>, cx: &mut Context<Self>) -> Self {
+        configure_app_menus(cx);
+        let focus_handle = cx.focus_handle();
+        let menu_bar = AppMenuBar::new(cx);
         Self {
+            focus_handle,
+            menu_bar,
+            axis_config: ChartAxisConfig::default(),
             recording: false,
             session_id: 0,
             sample_count: 0,
@@ -73,6 +364,98 @@ impl Emberwake {
             source: Arc::new(Mutex::new(source)),
             poll_task: None,
         }
+    }
+
+    fn set_axis_config(&mut self, axis_config: ChartAxisConfig, cx: &mut Context<Self>) {
+        if self.axis_config != axis_config {
+            self.axis_config = axis_config;
+            cx.notify();
+        }
+    }
+
+    fn on_open_axis_config(
+        &mut self,
+        _: &OpenAxisConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_axis_config_dialog(window, cx);
+    }
+
+    fn open_axis_config_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+
+        let initial = self.axis_config;
+        let emberwake = cx.weak_entity();
+        let form = cx.new(|cx| AxisConfigForm::new(initial, emberwake, window, cx));
+        let first_input = form.read(cx).x_min_input.clone();
+        let initial_focus = Cell::new(true);
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                first_input.focus_handle(cx).focus(window, cx);
+            }
+
+            let form_for_ok = form.clone();
+            let form_for_reset = form.clone();
+            let form_for_apply = form.clone();
+
+            dialog
+                .title(AXIS_CONFIG_DIALOG_TITLE)
+                .w(px(440.))
+                .on_ok(move |_, _, cx| form_for_ok.update(cx, |f, cx| f.try_apply(cx)))
+                .child(form.clone())
+                .footer(
+                    DialogFooter::new()
+                        .w_full()
+                        .justify_between()
+                        .child(
+                            Button::new("axis-config-reset")
+                                .ghost()
+                                .label("Reset Defaults")
+                                .on_click(move |_, window, cx| {
+                                    form_for_reset.update(cx, |f, cx| f.reset_defaults(window, cx));
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("axis-config-cancel")
+                                        .label("Cancel")
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("axis-config-apply")
+                                        .primary()
+                                        .label("Apply")
+                                        .on_click(move |_, window, cx| {
+                                            if form_for_apply.update(cx, |f, cx| f.try_apply(cx)) {
+                                                window.close_dialog(cx);
+                                            }
+                                        }),
+                                ),
+                        ),
+                )
+        });
+    }
+
+    fn render_menu_bar(&self, cx: &App) -> impl IntoElement {
+        h_flex()
+            .id("menu-bar")
+            .test_support()
+            .w_full()
+            .h(px(28.))
+            .flex_shrink_0()
+            .px_2()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().title_bar)
+            .child(self.menu_bar.clone())
     }
 
     fn toggle_roast(&mut self, cx: &mut Context<Self>) {
@@ -342,7 +725,7 @@ impl Emberwake {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().group_box)
-            // Top chart header: chart label on top + channel legend
+            // Top chart header: chart label on top + axis range summary + channel legend
             .child(
                 h_flex()
                     .w_full()
@@ -350,10 +733,21 @@ impl Emberwake {
                     .items_center()
                     .gap_3()
                     .child(
-                        Label::new("Roast Profile")
-                            .id("roast-chart-label")
-                            .text_base()
-                            .font_semibold(),
+                        h_flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                Label::new("Roast Profile")
+                                    .id("roast-chart-label")
+                                    .text_base()
+                                    .font_semibold(),
+                            )
+                            .child(
+                                Label::new(self.axis_config.summary_text())
+                                    .id("roast-chart-axis-range")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -406,7 +800,10 @@ impl Emberwake {
                             .w_full()
                             .min_h(px(180.))
                             .relative()
-                            .child(RoastProfilePlot::new(self.samples.clone()))
+                            .child(RoastProfilePlot::new(
+                                self.samples.clone(),
+                                self.axis_config,
+                            ))
                             .when_some(empty_hint, |this, hint| {
                                 this.child(
                                     h_flex()
@@ -525,25 +922,38 @@ impl Emberwake {
 
 impl Render for Emberwake {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
+        v_flex()
+            .id("emberwake-root")
+            .test_support()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_open_axis_config))
             .size_full()
-            .p_4()
-            .gap_4()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            // Left panel: Roast Profile Chart (label on top, X = Roast Time, Y = Temperature)
-            .child(self.render_roast_profile_chart(cx))
-            // Right column: Top-right live readings + right-side roast status text and button
+            .child(self.render_menu_bar(cx))
             .child(
-                v_flex()
-                    .id("roast-right-panel")
-                    .test_support()
-                    .w(px(424.))
-                    .flex_shrink_0()
-                    .h_full()
+                h_flex()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .px_4()
+                    .pb_4()
+                    .pt_1()
                     .gap_4()
-                    .child(self.render_top_right_temperatures(cx))
-                    .child(self.render_right_controls(cx)),
+                    // Left panel: Roast Profile Chart (label on top, X = Roast Time, Y = Temperature)
+                    .child(self.render_roast_profile_chart(cx))
+                    // Right column: Top-right live readings + right-side roast status text and button
+                    .child(
+                        v_flex()
+                            .id("roast-right-panel")
+                            .test_support()
+                            .w(px(424.))
+                            .flex_shrink_0()
+                            .h_full()
+                            .gap_4()
+                            .child(self.render_top_right_temperatures(cx))
+                            .child(self.render_right_controls(cx)),
+                    ),
             )
     }
 }
@@ -560,18 +970,24 @@ fn main() {
             ..Default::default()
         };
 
-        open_window(options, cx, |_, cx| cx.new(|_| Emberwake::new())).detach_and_log_err(cx);
+        open_window(options, cx, |_, cx| cx.new(Emberwake::new)).detach_and_log_err(cx);
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Emberwake, format_channel_subtitle, format_temperature};
-    use crate::chart::RoastSample;
+    use super::{
+        AXIS_CONFIG_DIALOG_TITLE, AXIS_CONFIG_MENU_ITEM_LABEL, CONFIG_MENU_LABEL, Emberwake,
+        format_channel_subtitle, format_temperature,
+    };
+    use crate::chart::{ChartAxisConfig, RoastSample};
     use crate::kapok::{KapokChannel, KapokSnapshot, POLL_INTERVAL, TemperatureSource};
     use gpui_kit::base::Root;
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-    use gpui_kit::{AppContext as _, Entity, Size, TestAppContext, WindowHandle, px, size};
+    use gpui_kit::{
+        App, AppContext as _, Entity, Role, Size, TestAppContext, Window, WindowHandle, px, size,
+    };
     use std::collections::VecDeque;
     use std::sync::{
         Arc,
@@ -609,7 +1025,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let mut view_slot = None;
         let handle = cx.open_window(window_size, |window, cx| {
-            let view = cx.new(|_| Emberwake::with_source(source));
+            let view = cx.new(|cx| Emberwake::with_source(source, cx));
             view_slot = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -986,5 +1402,211 @@ mod tests {
             window.hover("roast-chart-canvas", cx);
         })
         .unwrap();
+    }
+
+    fn replace_field_text(window: &mut Window, field_id: &'static str, text: &str, cx: &mut App) {
+        window.within(field_id).click("input-state", cx);
+        let select_all = if cx.platform_info().is_mac() {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        window.press(select_all, cx);
+        window.press("backspace", cx);
+        window.input(text, cx);
+    }
+
+    #[gpui_kit::test]
+    fn menu_item_opens_axis_config_popup_and_updates_both_chart_axes(cx: &mut TestAppContext) {
+        let scripted = ScriptedSource {
+            snapshots: VecDeque::new(),
+            reads: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let (handle, view) = mount_test_window(cx, size(px(1080.), px(720.)), Box::new(scripted));
+
+        // 1. Default X-axis range is -1.0 to 15.0 minutes and Y-axis range is 0 to 300 °C.
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.axis_config,
+                ChartAxisConfig {
+                    x_min_mins: -1.0,
+                    x_max_mins: 15.0,
+                    y_min_c: 0.0,
+                    y_max_c: 300.0,
+                }
+            );
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!window.has_active_dialog(cx));
+            assert!(window.try_find("axis-config-panel").is_none());
+            assert_eq!(
+                window.find("roast-chart-axis-range").value(),
+                Some("X: -1.0 to 15.0 min · Y: 0 to 300 °C")
+            );
+
+            // Top menu bar exposes the "Config" menu button.
+            let menu_button = window.find_by_label(CONFIG_MENU_LABEL);
+            assert!(menu_button.visible());
+            assert_eq!(menu_button.role(), Some(Role::Button));
+
+            // 2. Click "Config" menu -> reveals "Chart Axis Range..." menu item.
+            window.within("menu-bar").click("menu", cx);
+            let menu_item = window.find_by_label(AXIS_CONFIG_MENU_ITEM_LABEL);
+            assert!(menu_item.visible());
+            assert_eq!(menu_item.role(), Some(Role::MenuItem));
+
+            // Click the menu item to pop up the axis configuration dialog.
+            window.click(0usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 3. Verify popup config panel is open and pre-filled with -1.0..15.0 min and 0..300 °C.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            let dialog = window.find_by_label(AXIS_CONFIG_DIALOG_TITLE);
+            assert_eq!(dialog.role(), Some(Role::Dialog));
+            assert!(window.find("axis-config-panel").visible());
+
+            assert_eq!(
+                window.within("x-min-field").find("input-state").value(),
+                Some("-1.0")
+            );
+            assert_eq!(
+                window.within("x-max-field").find("input-state").value(),
+                Some("15.0")
+            );
+            assert_eq!(
+                window.within("y-min-field").find("input-state").value(),
+                Some("0")
+            );
+            assert_eq!(
+                window.within("y-max-field").find("input-state").value(),
+                Some("300")
+            );
+
+            // 4. Invalid range (X min >= X max) shows an error and keeps dialog open.
+            replace_field_text(window, "x-min-field", "20", cx);
+            window.click("axis-config-apply", cx);
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(
+                window.find("axis-config-error").value(),
+                Some("X-axis minimum must be less than maximum.")
+            );
+
+            // 5. Enter valid custom ranges for both X-axis and Y-axis (plus stepper increment).
+            replace_field_text(window, "x-min-field", "-2.0", cx);
+            assert!(window.try_find("axis-config-error").is_none());
+            replace_field_text(window, "x-max-field", "12.5", cx);
+            replace_field_text(window, "y-min-field", "50", cx);
+            replace_field_text(window, "y-max-field", "250", cx);
+            window.within("y-max-field").click("increment", cx);
+            assert_eq!(
+                window.within("y-max-field").find("input-state").value(),
+                Some("260")
+            );
+
+            window.click("axis-config-apply", cx);
+            assert!(!window.has_active_dialog(cx));
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+
+        // Verify both axis ranges updated on the application state and chart header.
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.axis_config,
+                ChartAxisConfig {
+                    x_min_mins: -2.0,
+                    x_max_mins: 12.5,
+                    y_min_c: 50.0,
+                    y_max_c: 260.0,
+                }
+            );
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("roast-chart-axis-range").value(),
+                Some("X: -2.0 to 12.5 min · Y: 50 to 260 °C")
+            );
+
+            // 6. Re-open from menu item -> Cancel discards edits; Reset Defaults + Apply restores defaults.
+            window.within("menu-bar").click("menu", cx);
+            window.click(0usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.within("x-min-field").find("input-state").value(),
+                Some("-2.0")
+            );
+            assert_eq!(
+                window.within("y-max-field").find("input-state").value(),
+                Some("260")
+            );
+
+            // Click Reset Defaults, then Cancel -> saved custom config stays intact.
+            window.click("axis-config-reset", cx);
+            assert_eq!(
+                window.within("x-min-field").find("input-state").value(),
+                Some("-1.0")
+            );
+            assert_eq!(
+                window.within("x-max-field").find("input-state").value(),
+                Some("15.0")
+            );
+            window.click("axis-config-cancel", cx);
+            assert!(!window.has_active_dialog(cx));
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.axis_config.x_min_mins, -2.0);
+            assert_eq!(app.axis_config.x_max_mins, 12.5);
+        });
+
+        // Open once more, Reset Defaults, and confirm via Enter key.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.within("menu-bar").click("menu", cx);
+            window.click(0usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("axis-config-reset", cx);
+            window.within("x-min-field").click("input-state", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(
+                window.find("roast-chart-axis-range").value(),
+                Some("X: -1.0 to 15.0 min · Y: 0 to 300 °C")
+            );
+        })
+        .unwrap();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.axis_config, ChartAxisConfig::default());
+        });
     }
 }
