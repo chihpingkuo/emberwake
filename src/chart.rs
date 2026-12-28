@@ -501,12 +501,7 @@ impl Plot for RoastProfilePlot {
         PlotLabel::new(y_labels).paint(&bounds, window, cx);
 
         // 3. Multi-channel temperature curves (ET, BT, Inlet), clipped to the plot frame.
-        let show_dots = self.samples.len() <= 80;
-        let dot_size = if self.samples.len() <= 30 {
-            px(6.0)
-        } else {
-            px(4.5)
-        };
+        const LINE_STROKE_WIDTH: Pixels = px(2.0);
         let bleed = px(1.0);
         let clip_mask = ContentMask {
             bounds: Bounds::from_corners(
@@ -532,21 +527,17 @@ impl Plot for RoastProfilePlot {
                     continue;
                 }
 
-                let should_dot = show_dots || projected.len() == 1;
+                let is_single_point = projected.len() == 1;
                 let mut line = Line::new()
                     .data(projected)
                     .x(|(x, _)| Some(*x))
                     .y(|(_, y)| Some(*y))
                     .stroke(accent)
-                    .stroke_width(px(2.0))
+                    .stroke_width(LINE_STROKE_WIDTH)
                     .curve(Curve::Linear);
 
-                if should_dot {
-                    line = line
-                        .dot()
-                        .dot_size(dot_size)
-                        .dot_fill(accent)
-                        .dot_stroke(cx.theme().background);
+                if is_single_point {
+                    line = line.dot().dot_size(LINE_STROKE_WIDTH).dot_fill(accent);
                 }
 
                 prepared_lines.push(line);
