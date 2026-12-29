@@ -28,6 +28,90 @@ const PLOT_TOP_PAD: f32 = 10.0;
 const PLOT_RIGHT_PAD: f32 = 16.0;
 const HOVER_DOT_SIZE: Pixels = px(8.0);
 const HOVER_HALO_SIZE: Pixels = px(18.0);
+const EVENT_DOT_SIZE: f32 = 8.0;
+
+/// Returns the accent color used for roast milestone event markers and labels on the chart.
+pub(crate) fn event_accent(cx: &App) -> Hsla {
+    cx.theme().chart_4
+}
+
+/// Standard coffee roasting milestone buttons arranged along the bottom event bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoastEventPreset {
+    Charge,
+    DryEnd,
+    FirstCrack,
+    FirstCrackEnd,
+    SecondCrack,
+    SecondCrackEnd,
+    Drop,
+}
+
+impl RoastEventPreset {
+    pub const ALL: [Self; 7] = [
+        Self::Charge,
+        Self::DryEnd,
+        Self::FirstCrack,
+        Self::FirstCrackEnd,
+        Self::SecondCrack,
+        Self::SecondCrackEnd,
+        Self::Drop,
+    ];
+
+    pub const fn button_id(self) -> &'static str {
+        match self {
+            Self::Charge => "event-btn-charge",
+            Self::DryEnd => "event-btn-dry-end",
+            Self::FirstCrack => "event-btn-1st-crack",
+            Self::FirstCrackEnd => "event-btn-1st-crack-end",
+            Self::SecondCrack => "event-btn-2nd-crack",
+            Self::SecondCrackEnd => "event-btn-2nd-crack-end",
+            Self::Drop => "event-btn-drop",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Charge => "Charge",
+            Self::DryEnd => "Dry End",
+            Self::FirstCrack => "1st Crack",
+            Self::FirstCrackEnd => "1st Crack End",
+            Self::SecondCrack => "2nd Crack",
+            Self::SecondCrackEnd => "2nd Crack End",
+            Self::Drop => "Drop",
+        }
+    }
+}
+
+/// A marked coffee roasting event with `(name, time, temperature)`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RoastEvent {
+    pub name: String,
+    /// Roast time in seconds (`MM:SS`, may be negative for pre-charge events).
+    pub time_secs: f64,
+    /// Event temperature in °C.
+    pub temperature_c: f64,
+}
+
+impl RoastEvent {
+    pub(crate) fn new(name: impl Into<String>, time_secs: f64, temperature_c: f64) -> Self {
+        Self {
+            name: name.into(),
+            time_secs,
+            temperature_c,
+        }
+    }
+
+    pub(crate) fn chart_label(&self) -> SharedString {
+        format!(
+            "{} · {} · {:.1}°C",
+            self.name,
+            format_roast_time(self.time_secs),
+            self.temperature_c
+        )
+        .into()
+    }
+}
 
 /// User-configurable X-axis (roast time in minutes) and Y-axis (temperature in °C) ranges.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -207,6 +291,76 @@ pub(crate) fn format_roast_time(seconds: f64) -> String {
     }
 }
 
+/// Parses a user-entered event time string in `MM:SS` / `-MM:SS` (e.g. `01:30`, `-00:15`, `9:05.5`)
+/// or plain numeric seconds (e.g. `90`, `-15`, `105.5`) into finite seconds.
+pub(crate) fn parse_roast_time_input(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("enter a valid time (MM:SS or seconds).".to_string());
+    }
+
+    if let Some((mins_part, secs_part)) = trimmed.split_once(':') {
+        if secs_part.contains(':') {
+            return Err("enter a valid time (MM:SS or seconds).".to_string());
+        }
+        let mins_trimmed = mins_part.trim();
+        let (sign, mins_digits) = if let Some(rest) = mins_trimmed.strip_prefix('-') {
+            (-1.0, rest)
+        } else if let Some(rest) = mins_trimmed.strip_prefix('+') {
+            (1.0, rest)
+        } else {
+            (1.0, mins_trimmed)
+        };
+
+        if mins_digits.is_empty() || !mins_digits.chars().all(|c| c.is_ascii_digit()) {
+            return Err("enter a valid time (MM:SS or seconds).".to_string());
+        }
+        let mins: f64 = mins_digits
+            .parse::<u64>()
+            .map(|v| v as f64)
+            .map_err(|_| "enter a valid time (MM:SS or seconds).".to_string())?;
+
+        let secs_trimmed = secs_part.trim();
+        if secs_trimmed.is_empty()
+            || secs_trimmed.starts_with('-')
+            || secs_trimmed.starts_with('+')
+        {
+            return Err("enter a valid time (MM:SS or seconds).".to_string());
+        }
+        let secs: f64 = secs_trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or_else(|| "enter a valid time (MM:SS or seconds).".to_string())?;
+        if secs >= SECS_PER_MIN {
+            return Err("seconds in MM:SS must be less than 60.".to_string());
+        }
+
+        let total = sign * (mins * SECS_PER_MIN + secs);
+        if !total.is_finite() {
+            return Err("time must be finite.".to_string());
+        }
+        Ok(if total.abs() < 1e-9 { 0.0 } else { total })
+    } else {
+        let secs = trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| "enter a valid time (MM:SS or seconds).".to_string())?;
+        Ok(if secs.abs() < 1e-9 { 0.0 } else { secs })
+    }
+}
+
+/// Formats an event temperature value for input fields (`185.0`, `196.5`).
+pub(crate) fn format_event_temp_value(temp_c: f64) -> String {
+    let normalized = if !temp_c.is_finite() || temp_c.abs() < 1e-9 {
+        0.0
+    } else {
+        temp_c
+    };
+    format!("{normalized:.1}")
+}
+
 /// Formats a temperature tick on the Y-axis.
 pub(crate) fn format_temp_tick(temp_c: f64) -> SharedString {
     let normalized = if temp_c.abs() < 1e-9 { 0.0 } else { temp_c };
@@ -377,17 +531,24 @@ impl PlotGeometry {
     }
 }
 
-/// Interactive multi-series GPUI plot rendering ET, BT, and Inlet temperatures vs. roast time.
+/// Interactive multi-series GPUI plot rendering ET, BT, and Inlet temperatures vs. roast time,
+/// plus marked roasting milestone events `(name, time, temperature)`.
 pub(crate) struct RoastProfilePlot {
     samples: Vec<RoastSample>,
+    events: Vec<RoastEvent>,
     axis_config: ChartAxisConfig,
     y_label_gutter: f32,
 }
 
 impl RoastProfilePlot {
-    pub(crate) fn new(samples: Vec<RoastSample>, axis_config: ChartAxisConfig) -> Self {
+    pub(crate) fn new(
+        samples: Vec<RoastSample>,
+        events: Vec<RoastEvent>,
+        axis_config: ChartAxisConfig,
+    ) -> Self {
         Self {
             samples,
+            events,
             axis_config,
             y_label_gutter: MIN_Y_AXIS_GUTTER,
         }
@@ -554,6 +715,107 @@ impl Plot for RoastProfilePlot {
                 });
             });
         }
+
+        // 4. Marked roasting events: dashed vertical time guides, (time, temp) markers, and labels.
+        let mut visible_events: Vec<(&RoastEvent, f32)> = self
+            .events
+            .iter()
+            .filter(|ev| {
+                ev.time_secs.is_finite()
+                    && ev.time_secs >= geom.x_min
+                    && ev.time_secs <= geom.x_max
+            })
+            .filter_map(|ev| {
+                let x_px = geom.x_scale.tick(&ev.time_secs)?;
+                x_px.is_finite().then_some((ev, x_px))
+            })
+            .collect();
+        visible_events.sort_by(|(a, _), (b, _)| a.time_secs.total_cmp(&b.time_secs));
+
+        if !visible_events.is_empty() {
+            let ev_color = event_accent(cx);
+            let ev_x_offsets: Vec<Pixels> = visible_events
+                .iter()
+                .map(|(_, x_px)| px(*x_px - geom.plot_left))
+                .collect();
+
+            Grid::new()
+                .x(ev_x_offsets)
+                .stroke(ev_color.opacity(0.65))
+                .dash_array(&[px(3.0), px(3.0)])
+                .paint(&plot_rect, window);
+
+            let lane_step = TEXT_SIZE + 5.0;
+            let max_lanes = ((geom.plot_height() - 8.0) / lane_step)
+                .floor()
+                .max(1.0) as usize;
+            let mut lanes: Vec<Vec<(f32, f32)>> = vec![Vec::new(); max_lanes];
+            let mut event_labels: Vec<Text> = Vec::with_capacity(visible_events.len());
+            let mut event_dots: Vec<PaintQuad> = Vec::new();
+            let half_dot = EVENT_DOT_SIZE * 0.5;
+
+            for (ev, x_px) in visible_events {
+                if ev.temperature_c.is_finite()
+                    && ev.temperature_c >= geom.y_min
+                    && ev.temperature_c <= geom.y_max
+                    && let Some(y_px) = geom
+                        .y_scale
+                        .tick(&ev.temperature_c)
+                        .filter(|y| y.is_finite())
+                {
+                    let dot_origin = bounds.origin + point(px(x_px - half_dot), px(y_px - half_dot));
+                    event_dots.push(quad(
+                        Bounds::new(dot_origin, size(px(EVENT_DOT_SIZE), px(EVENT_DOT_SIZE))),
+                        px(half_dot),
+                        ev_color,
+                        px(1.5),
+                        cx.theme().background,
+                        BorderStyle::default(),
+                    ));
+                }
+
+                let label_text = ev.chart_label();
+                let text_w = measure_text_width(&label_text, px(TEXT_SIZE), window);
+                let (left_x, right_x, anchor_x, align) =
+                    if x_px + 4.0 + text_w <= geom.plot_right - 2.0 {
+                        let lx = x_px + 4.0;
+                        (lx, lx + text_w, lx, TextAlign::Left)
+                    } else if x_px - 4.0 - text_w >= geom.plot_left + 2.0 {
+                        let rx = x_px - 4.0;
+                        (rx - text_w, rx, rx, TextAlign::Right)
+                    } else if (geom.plot_right - x_px) >= (x_px - geom.plot_left) {
+                        let lx = x_px + 4.0;
+                        (lx, lx + text_w, lx, TextAlign::Left)
+                    } else {
+                        let rx = x_px - 4.0;
+                        (rx - text_w, rx, rx, TextAlign::Right)
+                    };
+
+                let chosen_lane = lanes
+                    .iter()
+                    .position(|intervals| {
+                        intervals
+                            .iter()
+                            .all(|&(l, r)| right_x + 4.0 < l || left_x - 4.0 > r)
+                    })
+                    .unwrap_or(event_labels.len() % max_lanes);
+                lanes[chosen_lane].push((left_x, right_x));
+
+                let label_y = geom.plot_top + 4.0 + (chosen_lane as f32) * lane_step;
+                event_labels.push(
+                    Text::new(label_text, point(px(anchor_x), px(label_y)), ev_color)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .align(align),
+                );
+            }
+
+            window.with_content_mask(Some(clip_mask), |window| {
+                for dot_quad in event_dots {
+                    window.paint_quad(dot_quad);
+                }
+                PlotLabel::new(event_labels).paint(&bounds, window, cx);
+            });
+        }
     }
 
     fn tooltip_state(
@@ -562,7 +824,7 @@ impl Plot for RoastProfilePlot {
         bounds: Bounds<Pixels>,
         _cx: &App,
     ) -> Option<TooltipState> {
-        if self.samples.is_empty() {
+        if self.samples.is_empty() && self.events.is_empty() {
             return None;
         }
         let geom = PlotGeometry::compute(bounds, self.y_label_gutter, self.axis_config)?;
@@ -580,7 +842,7 @@ impl Plot for RoastProfilePlot {
         let ratio = ((px_x - geom.plot_left) / geom.plot_width()).clamp(0.0, 1.0) as f64;
         let target_secs = geom.x_min + ratio * (geom.x_max - geom.x_min);
 
-        let (nearest_ix, sample) = self
+        let nearest_sample = self
             .samples
             .iter()
             .enumerate()
@@ -589,9 +851,59 @@ impl Plot for RoastProfilePlot {
                 (a.elapsed_secs - target_secs)
                     .abs()
                     .total_cmp(&(b.elapsed_secs - target_secs).abs())
-            })?;
+            })
+            .and_then(|(ix, s)| {
+                let sx = geom.x_scale.tick(&s.elapsed_secs)?;
+                Some((ix, s, sx))
+            });
 
-        let sample_x = geom.x_scale.tick(&sample.elapsed_secs)?;
+        let nearest_event = self
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, ev)| {
+                ev.time_secs.is_finite()
+                    && ev.time_secs >= geom.x_min
+                    && ev.time_secs <= geom.x_max
+            })
+            .min_by(|(_, a), (_, b)| {
+                (a.time_secs - target_secs)
+                    .abs()
+                    .total_cmp(&(b.time_secs - target_secs).abs())
+            })
+            .and_then(|(ix, ev)| {
+                let ex = geom.x_scale.tick(&ev.time_secs)?;
+                Some((ix, ev, ex))
+            });
+
+        let prefer_event = match (&nearest_sample, &nearest_event) {
+            (None, Some(_)) => true,
+            (Some((_, _, sx)), Some((_, _, ex))) => {
+                let ev_dx = (ex - px_x).abs();
+                let sample_dx = (sx - px_x).abs();
+                ev_dx <= 8.0 && ev_dx + 0.5 < sample_dx
+            }
+            _ => false,
+        };
+
+        if prefer_event {
+            let (ev_ix, ev, ev_x) = nearest_event?;
+            let mut dots = Vec::new();
+            if ev.temperature_c.is_finite()
+                && ev.temperature_c >= geom.y_min
+                && ev.temperature_c <= geom.y_max
+                && let Some(y) = geom.y_scale.tick(&ev.temperature_c)
+            {
+                dots.push(point(px(ev_x), px(y)));
+            }
+            return Some(TooltipState::new(
+                self.samples.len() + ev_ix,
+                point(px(ev_x), position.y),
+                dots,
+            ));
+        }
+
+        let (nearest_ix, sample, sample_x) = nearest_sample?;
         let dots: Vec<Point<Pixels>> = KapokChannel::ALL
             .into_iter()
             .filter_map(|ch| {
@@ -619,13 +931,51 @@ impl Plot for RoastProfilePlot {
         _window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let sample = self.samples.get(state.index)?;
         let geom = PlotGeometry::compute(bounds, self.y_label_gutter, self.axis_config)?;
+        let ev_color = event_accent(cx);
+
+        if state.index >= self.samples.len() {
+            let ev = self.events.get(state.index - self.samples.len())?;
+            if !ev.time_secs.is_finite()
+                || ev.time_secs < geom.x_min
+                || ev.time_secs > geom.x_max
+            {
+                return None;
+            }
+            let x = geom.x_scale.tick(&ev.time_secs)?;
+            let mut dots = Vec::new();
+            if ev.temperature_c.is_finite()
+                && ev.temperature_c >= geom.y_min
+                && ev.temperature_c <= geom.y_max
+                && let Some(y) = geom.y_scale.tick(&ev.temperature_c)
+            {
+                dots.push(
+                    Dot::new(point(px(x), px(y)))
+                        .size(HOVER_DOT_SIZE)
+                        .halo(HOVER_HALO_SIZE)
+                        .stroke(cx.theme().background)
+                        .fill(ev_color),
+                );
+            }
+
+            let tooltip = Tooltip::new(cursor, bounds.size)
+                .gap(px(10.0))
+                .cross_line(
+                    CrossLine::new(state.cross_line).span(geom.plot_top, geom.plot_height()),
+                )
+                .dots(dots)
+                .title(format!("Event · {}", ev.name))
+                .row(ev_color, "Time", format_roast_time(ev.time_secs))
+                .row(ev_color, "Temp", format!("{:.1} °C", ev.temperature_c));
+            return Some(tooltip.into_any_element());
+        }
+
+        let sample = self.samples.get(state.index)?;
         if sample.elapsed_secs < geom.x_min || sample.elapsed_secs > geom.x_max {
             return None;
         }
 
-        let dots: Vec<Dot> = KapokChannel::ALL
+        let mut dots: Vec<Dot> = KapokChannel::ALL
             .into_iter()
             .filter_map(|ch| {
                 let temp = sample.reading(ch)?;
@@ -645,6 +995,33 @@ impl Plot for RoastProfilePlot {
             })
             .collect();
 
+        let coincidental_events: Vec<&RoastEvent> = self
+            .events
+            .iter()
+            .filter(|ev| {
+                ev.time_secs.is_finite() && (ev.time_secs - sample.elapsed_secs).abs() <= 1.5
+            })
+            .collect();
+
+        for ev in &coincidental_events {
+            if ev.temperature_c.is_finite()
+                && ev.temperature_c >= geom.y_min
+                && ev.temperature_c <= geom.y_max
+                && let (Some(x), Some(y)) = (
+                    geom.x_scale.tick(&ev.time_secs),
+                    geom.y_scale.tick(&ev.temperature_c),
+                )
+            {
+                dots.push(
+                    Dot::new(point(px(x), px(y)))
+                        .size(HOVER_DOT_SIZE)
+                        .halo(HOVER_HALO_SIZE)
+                        .stroke(cx.theme().background)
+                        .fill(ev_color),
+                );
+            }
+        }
+
         let mut tooltip = Tooltip::new(cursor, bounds.size)
             .gap(px(10.0))
             .cross_line(
@@ -659,6 +1036,18 @@ impl Plot for RoastProfilePlot {
                 None => "--.- °C".to_string(),
             };
             tooltip = tooltip.row(channel_accent(ch, cx), ch.label(), value_text);
+        }
+
+        for ev in coincidental_events {
+            tooltip = tooltip.row(
+                ev_color,
+                ev.name.clone(),
+                format!(
+                    "{} · {:.1} °C",
+                    format_roast_time(ev.time_secs),
+                    ev.temperature_c
+                ),
+            );
         }
 
         Some(tooltip.into_any_element())
@@ -817,5 +1206,49 @@ mod tests {
             - (custom_geom.plot_top + custom_geom.plot_height() * 0.5))
             .abs()
             < 1e-3);
+    }
+
+    #[::core::prelude::v1::test]
+    fn parses_event_time_inputs_in_mm_ss_and_seconds_and_exposes_all_seven_presets() {
+        assert_eq!(parse_roast_time_input("00:00"), Ok(0.0));
+        assert_eq!(parse_roast_time_input(" 01:30 "), Ok(90.0));
+        assert_eq!(parse_roast_time_input("9:05"), Ok(545.0));
+        assert_eq!(parse_roast_time_input("-00:15"), Ok(-15.0));
+        assert_eq!(parse_roast_time_input("-01:30.5"), Ok(-90.5));
+        assert_eq!(parse_roast_time_input("120"), Ok(120.0));
+        assert_eq!(parse_roast_time_input("-12.5"), Ok(-12.5));
+
+        assert!(parse_roast_time_input("").is_err());
+        assert!(parse_roast_time_input("01:60").is_err());
+        assert!(parse_roast_time_input("01:-05").is_err());
+        assert!(parse_roast_time_input("01:02:03").is_err());
+        assert!(parse_roast_time_input("abc").is_err());
+
+        let labels: Vec<&str> = RoastEventPreset::ALL.iter().map(|p| p.label()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Charge",
+                "Dry End",
+                "1st Crack",
+                "1st Crack End",
+                "2nd Crack",
+                "2nd Crack End",
+                "Drop",
+            ]
+        );
+
+        assert_eq!(
+            RoastEvent::new("1st Crack", 525.0, 196.8)
+                .chart_label()
+                .as_ref(),
+            "1st Crack · 08:45 · 196.8°C"
+        );
+        assert_eq!(
+            RoastEvent::new("Charge", -15.0, 180.0)
+                .chart_label()
+                .as_ref(),
+            "Charge · -00:15 · 180.0°C"
+        );
     }
 }
