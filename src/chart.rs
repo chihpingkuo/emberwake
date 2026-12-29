@@ -35,6 +35,246 @@ pub(crate) fn event_accent(cx: &App) -> Hsla {
     cx.theme().chart_4
 }
 
+/// Returns the theme accent color associated with a coffee roasting phase.
+pub(crate) fn phase_accent(phase: RoastPhase, cx: &App) -> Hsla {
+    match phase {
+        RoastPhase::Dry => cx.theme().success,
+        RoastPhase::Maillard => cx.theme().warning,
+        RoastPhase::Develop => cx.theme().chart_5,
+    }
+}
+
+/// The three canonical coffee roasting phases defined by start and end milestone events:
+/// - Dry: `[Charge to Dry End]`
+/// - Maillard: `[Dry End to 1st Crack]`
+/// - Develop: `[1st Crack to Drop]`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoastPhase {
+    Dry,
+    Maillard,
+    Develop,
+}
+
+impl RoastPhase {
+    pub const ALL: [Self; 3] = [Self::Dry, Self::Maillard, Self::Develop];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dry => "Dry",
+            Self::Maillard => "Maillard",
+            Self::Develop => "Develop",
+        }
+    }
+
+    pub const fn start_preset(self) -> RoastEventPreset {
+        match self {
+            Self::Dry => RoastEventPreset::Charge,
+            Self::Maillard => RoastEventPreset::DryEnd,
+            Self::Develop => RoastEventPreset::FirstCrack,
+        }
+    }
+
+    pub const fn end_preset(self) -> RoastEventPreset {
+        match self {
+            Self::Dry => RoastEventPreset::DryEnd,
+            Self::Maillard => RoastEventPreset::FirstCrack,
+            Self::Develop => RoastEventPreset::Drop,
+        }
+    }
+
+    pub const fn card_id(self) -> &'static str {
+        match self {
+            Self::Dry => "phase-card-dry",
+            Self::Maillard => "phase-card-maillard",
+            Self::Develop => "phase-card-develop",
+        }
+    }
+
+    pub const fn name_id(self) -> &'static str {
+        match self {
+            Self::Dry => "phase-name-dry",
+            Self::Maillard => "phase-name-maillard",
+            Self::Develop => "phase-name-develop",
+        }
+    }
+
+    pub const fn time_id(self) -> &'static str {
+        match self {
+            Self::Dry => "phase-time-dry",
+            Self::Maillard => "phase-time-maillard",
+            Self::Develop => "phase-time-develop",
+        }
+    }
+
+    pub const fn pct_id(self) -> &'static str {
+        match self {
+            Self::Dry => "phase-pct-dry",
+            Self::Maillard => "phase-pct-maillard",
+            Self::Develop => "phase-pct-develop",
+        }
+    }
+
+    pub const fn temp_diff_id(self) -> &'static str {
+        match self {
+            Self::Dry => "phase-temp-dry",
+            Self::Maillard => "phase-temp-maillard",
+            Self::Develop => "phase-temp-develop",
+        }
+    }
+}
+
+/// Calculated metrics for a single roasting phase.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RoastPhaseMetrics {
+    /// Phase duration in seconds (`end_time_secs - start_time_secs`).
+    pub duration_secs: f64,
+    /// Phase share of total roast duration (`0.0..=100.0`).
+    pub percentage: f64,
+    /// Temperature difference (`end_temp_c - start_temp_c`) in °C, when end temperature is known.
+    pub temp_diff_c: Option<f64>,
+    /// True when the ending event does not exist yet and current roast time/temperature are used.
+    pub is_live: bool,
+}
+
+/// Finds a marked roasting event matching `preset` (case-insensitive, trimmed).
+pub(crate) fn find_preset_event(
+    events: &[RoastEvent],
+    preset: RoastEventPreset,
+) -> Option<&RoastEvent> {
+    let target = preset.label();
+    events
+        .iter()
+        .find(|ev| {
+            ev.name.trim().eq_ignore_ascii_case(target)
+                && ev.time_secs.is_finite()
+                && ev.temperature_c.is_finite()
+        })
+}
+
+/// Computes `[Dry, Maillard, Develop]` phase metrics from marked events, falling back to
+/// `current_time_secs` and `current_temp_c` whenever a started phase's ending event does not exist yet.
+pub(crate) fn compute_roast_phases(
+    events: &[RoastEvent],
+    current_time_secs: f64,
+    current_temp_c: Option<f64>,
+) -> [Option<RoastPhaseMetrics>; 3] {
+    #[derive(Clone, Copy)]
+    struct RawPhaseSpan {
+        start_secs: f64,
+        end_secs: f64,
+        temp_diff_c: Option<f64>,
+        is_live: bool,
+    }
+
+    let valid_current_time = current_time_secs.is_finite().then_some(current_time_secs);
+    let valid_current_temp = current_temp_c.filter(|v| v.is_finite());
+
+    let raw_spans: [Option<RawPhaseSpan>; 3] = RoastPhase::ALL.map(|phase| {
+        let start = find_preset_event(events, phase.start_preset())?;
+        if let Some(end) = find_preset_event(events, phase.end_preset()) {
+            if end.time_secs < start.time_secs {
+                return None;
+            }
+            Some(RawPhaseSpan {
+                start_secs: start.time_secs,
+                end_secs: end.time_secs,
+                temp_diff_c: Some(end.temperature_c - start.temperature_c),
+                is_live: false,
+            })
+        } else {
+            let end_secs = valid_current_time?;
+            if end_secs < start.time_secs {
+                return None;
+            }
+            Some(RawPhaseSpan {
+                start_secs: start.time_secs,
+                end_secs,
+                temp_diff_c: valid_current_temp.map(|temp| temp - start.temperature_c),
+                is_live: true,
+            })
+        }
+    });
+
+    let Some(earliest_start) = raw_spans
+        .iter()
+        .flatten()
+        .map(|s| s.start_secs)
+        .reduce(f64::min)
+    else {
+        return [None, None, None];
+    };
+    let latest_end = raw_spans
+        .iter()
+        .flatten()
+        .map(|s| s.end_secs)
+        .reduce(f64::max)
+        .unwrap_or(earliest_start);
+
+    let roast_start_secs = find_preset_event(events, RoastEventPreset::Charge)
+        .map_or_else(|| 0.0_f64.min(earliest_start), |ev| ev.time_secs);
+    let roast_end_secs = match find_preset_event(events, RoastEventPreset::Drop) {
+        Some(drop_ev) => drop_ev.time_secs.max(latest_end),
+        None => valid_current_time.map_or(latest_end, |now| now.max(latest_end)),
+    };
+    let total_roast_secs = (roast_end_secs - roast_start_secs).max(0.0);
+
+    raw_spans.map(|opt_span| {
+        let span = opt_span?;
+        let duration_secs = (span.end_secs - span.start_secs).max(0.0);
+        let percentage = if total_roast_secs > 0.0 {
+            ((duration_secs / total_roast_secs) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        Some(RoastPhaseMetrics {
+            duration_secs,
+            percentage,
+            temp_diff_c: span.temp_diff_c,
+            is_live: span.is_live,
+        })
+    })
+}
+
+/// Formats a phase's duration as `MM:SS` or `--:--` when the phase has not started.
+pub(crate) fn format_phase_time(metrics: Option<&RoastPhaseMetrics>) -> String {
+    match metrics {
+        Some(m) => format_roast_time(m.duration_secs),
+        None => "--:--".to_string(),
+    }
+}
+
+/// Formats a phase's percentage of total roast time as `XX.X%` or `--.-%` when inactive.
+pub(crate) fn format_phase_percentage(metrics: Option<&RoastPhaseMetrics>) -> String {
+    match metrics {
+        Some(m) if m.percentage.is_finite() => {
+            let normalized = if m.percentage.abs() < 0.05 {
+                0.0
+            } else {
+                m.percentage
+            };
+            format!("{normalized:.1}%")
+        }
+        _ => "--.-%".to_string(),
+    }
+}
+
+/// Formats a phase's signed temperature difference (`+44.4 °C`, `-22.6 °C`, `0.0 °C`, or `--.- °C`).
+pub(crate) fn format_phase_temp_diff(metrics: Option<&RoastPhaseMetrics>) -> String {
+    match metrics.and_then(|m| m.temp_diff_c) {
+        Some(diff) if diff.is_finite() => {
+            let rounded = (diff * 10.0).round() / 10.0;
+            if rounded > 0.0 {
+                format!("+{rounded:.1} °C")
+            } else if rounded < 0.0 {
+                format!("{rounded:.1} °C")
+            } else {
+                "0.0 °C".to_string()
+            }
+        }
+        _ => "--.- °C".to_string(),
+    }
+}
+
 /// Standard coffee roasting milestone buttons arranged along the bottom event bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RoastEventPreset {
@@ -1250,5 +1490,125 @@ mod tests {
                 .as_ref(),
             "Charge · -00:15 · 180.0°C"
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn computes_and_formats_roasting_phases_across_live_and_completed_milestones() {
+        assert_eq!(
+            RoastPhase::ALL.map(|p| (p.label(), p.start_preset(), p.end_preset())),
+            [
+                ("Dry", RoastEventPreset::Charge, RoastEventPreset::DryEnd),
+                (
+                    "Maillard",
+                    RoastEventPreset::DryEnd,
+                    RoastEventPreset::FirstCrack
+                ),
+                (
+                    "Develop",
+                    RoastEventPreset::FirstCrack,
+                    RoastEventPreset::Drop
+                ),
+            ]
+        );
+
+        // 1. No events marked yet -> all phases inactive with placeholder strings.
+        let empty = compute_roast_phases(&[], 45.0, Some(160.0));
+        assert_eq!(empty, [None, None, None]);
+        assert_eq!(format_phase_time(None), "--:--");
+        assert_eq!(format_phase_percentage(None), "--.-%");
+        assert_eq!(format_phase_temp_diff(None), "--.- °C");
+
+        // 2. Only Charge marked -> Dry uses current roast time and temperature; others inactive.
+        let mut events = vec![RoastEvent::new("Charge", 0.0, 180.0)];
+        let at_charge = compute_roast_phases(&events, 0.0, Some(180.0));
+        assert_eq!(
+            at_charge,
+            [
+                Some(RoastPhaseMetrics {
+                    duration_secs: 0.0,
+                    percentage: 0.0,
+                    temp_diff_c: Some(0.0),
+                    is_live: true,
+                }),
+                None,
+                None,
+            ]
+        );
+        assert_eq!(format_phase_time(at_charge[0].as_ref()), "00:00");
+        assert_eq!(format_phase_percentage(at_charge[0].as_ref()), "0.0%");
+        assert_eq!(format_phase_temp_diff(at_charge[0].as_ref()), "0.0 °C");
+
+        let mid_dry = compute_roast_phases(&events, 120.0, Some(145.5));
+        assert_eq!(format_phase_time(mid_dry[0].as_ref()), "02:00");
+        assert_eq!(format_phase_percentage(mid_dry[0].as_ref()), "100.0%");
+        assert_eq!(format_phase_temp_diff(mid_dry[0].as_ref()), "-34.5 °C");
+        assert!(mid_dry[1].is_none());
+        assert!(mid_dry[2].is_none());
+
+        // Missing sensor temperature keeps duration & percentage while formatting ΔT as "--.- °C".
+        let mid_dry_no_temp = compute_roast_phases(&events, 120.0, None);
+        assert_eq!(format_phase_time(mid_dry_no_temp[0].as_ref()), "02:00");
+        assert_eq!(
+            format_phase_percentage(mid_dry_no_temp[0].as_ref()),
+            "100.0%"
+        );
+        assert_eq!(
+            format_phase_temp_diff(mid_dry_no_temp[0].as_ref()),
+            "--.- °C"
+        );
+
+        // 3. Dry End marked at 04:00 (152.4 °C), ongoing Maillard at 06:00 (178.4 °C).
+        events.push(RoastEvent::new("Dry End", 240.0, 152.4));
+        let mid_maillard = compute_roast_phases(&events, 360.0, Some(178.4));
+        assert!(!mid_maillard[0].unwrap().is_live);
+        assert!(mid_maillard[1].unwrap().is_live);
+        assert!(mid_maillard[2].is_none());
+        assert_eq!(format_phase_time(mid_maillard[0].as_ref()), "04:00");
+        assert_eq!(format_phase_percentage(mid_maillard[0].as_ref()), "66.7%");
+        assert_eq!(format_phase_temp_diff(mid_maillard[0].as_ref()), "-27.6 °C");
+        assert_eq!(format_phase_time(mid_maillard[1].as_ref()), "02:00");
+        assert_eq!(format_phase_percentage(mid_maillard[1].as_ref()), "33.3%");
+        assert_eq!(format_phase_temp_diff(mid_maillard[1].as_ref()), "+26.0 °C");
+
+        // 4. 1st Crack marked at 08:00 (196.8 °C), ongoing Develop at 10:00 (210.2 °C).
+        events.push(RoastEvent::new("1st Crack", 480.0, 196.8));
+        let mid_develop = compute_roast_phases(&events, 600.0, Some(210.2));
+        assert!(!mid_develop[0].unwrap().is_live);
+        assert!(!mid_develop[1].unwrap().is_live);
+        assert!(mid_develop[2].unwrap().is_live);
+        assert_eq!(format_phase_time(mid_develop[0].as_ref()), "04:00");
+        assert_eq!(format_phase_percentage(mid_develop[0].as_ref()), "40.0%");
+        assert_eq!(format_phase_temp_diff(mid_develop[0].as_ref()), "-27.6 °C");
+        assert_eq!(format_phase_time(mid_develop[1].as_ref()), "04:00");
+        assert_eq!(format_phase_percentage(mid_develop[1].as_ref()), "40.0%");
+        assert_eq!(format_phase_temp_diff(mid_develop[1].as_ref()), "+44.4 °C");
+        assert_eq!(format_phase_time(mid_develop[2].as_ref()), "02:00");
+        assert_eq!(format_phase_percentage(mid_develop[2].as_ref()), "20.0%");
+        assert_eq!(format_phase_temp_diff(mid_develop[2].as_ref()), "+13.4 °C");
+
+        // 5. Drop marked at 10:00 (210.2 °C): advancing clock/cooldown temp does not alter phases.
+        events.push(RoastEvent::new("Drop", 600.0, 210.2));
+        let completed = compute_roast_phases(&events, 645.0, Some(130.0));
+        assert!(!completed[0].unwrap().is_live);
+        assert!(!completed[1].unwrap().is_live);
+        assert!(!completed[2].unwrap().is_live);
+        assert_eq!(format_phase_time(completed[2].as_ref()), "02:00");
+        assert_eq!(format_phase_percentage(completed[2].as_ref()), "20.0%");
+        assert_eq!(format_phase_temp_diff(completed[2].as_ref()), "+13.4 °C");
+
+        // 6. Non-zero Charge offset and case-insensitive event names compute accurate ratios.
+        let offset_events = vec![
+            RoastEvent::new(" charge ", 30.0, 175.0),
+            RoastEvent::new("dry end", 270.0, 150.0),
+            RoastEvent::new("1ST CRACK", 510.0, 195.0),
+            RoastEvent::new("DROP", 630.0, 208.0),
+        ];
+        let offset_phases = compute_roast_phases(&offset_events, 630.0, Some(208.0));
+        assert_eq!(format_phase_time(offset_phases[0].as_ref()), "04:00");
+        assert_eq!(format_phase_percentage(offset_phases[0].as_ref()), "40.0%");
+        assert_eq!(format_phase_time(offset_phases[1].as_ref()), "04:00");
+        assert_eq!(format_phase_percentage(offset_phases[1].as_ref()), "40.0%");
+        assert_eq!(format_phase_time(offset_phases[2].as_ref()), "02:00");
+        assert_eq!(format_phase_percentage(offset_phases[2].as_ref()), "20.0%");
     }
 }
