@@ -384,6 +384,11 @@ pub fn query_channel_on_stream<S: Read + Write + ?Sized>(
 pub trait TemperatureSource: Send {
     fn read_temperatures(&mut self) -> KapokSnapshot;
     fn close(&mut self);
+
+    #[cfg(test)]
+    fn simulated_read_delay(&mut self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// Production Kapok 501 serial reader using `COM3` at 9600, 8, N, 1 (Modbus ASCII).

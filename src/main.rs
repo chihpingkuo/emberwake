@@ -3,7 +3,7 @@ mod kapok;
 
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
     ActiveTheme, GlobalState, Sizable, Size, StyledExt, WindowExt as _,
@@ -735,7 +735,9 @@ struct Emberwake {
     state: AppState,
     poll_session_id: u64,
     roast_session_id: u64,
+    recording_started_at: Option<Instant>,
     elapsed_secs: u64,
+    charge_offset_secs: f64,
     sample_count: u64,
     latest: Option<KapokSnapshot>,
     samples: Vec<RoastSample>,
@@ -746,6 +748,14 @@ struct Emberwake {
 }
 
 impl Emberwake {
+    fn normalize_zero(value: f64) -> f64 {
+        if !value.is_finite() || value.abs() < 1e-9 {
+            0.0
+        } else {
+            value
+        }
+    }
+
     fn new(cx: &mut Context<Self>) -> Self {
         Self::with_source(Box::new(KapokSerialReader::com3()), cx)
     }
@@ -761,7 +771,9 @@ impl Emberwake {
             state: AppState::Idle,
             poll_session_id: 0,
             roast_session_id: 0,
+            recording_started_at: None,
             elapsed_secs: 0,
+            charge_offset_secs: 0.0,
             sample_count: 0,
             latest: None,
             samples: Vec::new(),
@@ -772,6 +784,26 @@ impl Emberwake {
         }
     }
 
+    /// Current roast time in seconds relative to `Charge` (`00:00`), or since `Start` before `Charge`.
+    fn roast_time_secs(&self) -> f64 {
+        Self::normalize_zero((self.elapsed_secs as f64) - self.charge_offset_secs)
+    }
+
+    /// Shifts the roast clock origin by `delta_secs` so the `Charge` timestamp becomes `00:00`
+    /// and all prior samples/events are rebased to negative timestamps.
+    fn rebase_roast_time(&mut self, delta_secs: f64) {
+        if !delta_secs.is_finite() || delta_secs.abs() < 1e-9 {
+            return;
+        }
+        self.charge_offset_secs = Self::normalize_zero(self.charge_offset_secs + delta_secs);
+        for sample in &mut self.samples {
+            sample.elapsed_secs = Self::normalize_zero(sample.elapsed_secs - delta_secs);
+        }
+        for event in &mut self.events {
+            event.time_secs = Self::normalize_zero(event.time_secs - delta_secs);
+        }
+    }
+
     fn set_axis_config(&mut self, axis_config: ChartAxisConfig, cx: &mut Context<Self>) {
         if self.axis_config != axis_config {
             self.axis_config = axis_config;
@@ -779,7 +811,37 @@ impl Emberwake {
         }
     }
 
-    fn set_events(&mut self, events: Vec<RoastEvent>, cx: &mut Context<Self>) {
+    fn set_events(&mut self, mut events: Vec<RoastEvent>, cx: &mut Context<Self>) {
+        let has_roast_progress = self.state == AppState::Recording
+            || self.elapsed_secs > 0
+            || !self.samples.is_empty();
+        if has_roast_progress
+            && let Some(charge_time_secs) = events
+                .iter()
+                .find(|ev| {
+                    ev.name
+                        .trim()
+                        .eq_ignore_ascii_case(RoastEventPreset::Charge.label())
+                })
+                .map(|ev| ev.time_secs)
+            && charge_time_secs.is_finite()
+            && charge_time_secs.abs() >= 1e-9
+            && charge_time_secs <= self.roast_time_secs()
+        {
+            self.charge_offset_secs =
+                Self::normalize_zero(self.charge_offset_secs + charge_time_secs);
+            for sample in &mut self.samples {
+                sample.elapsed_secs =
+                    Self::normalize_zero(sample.elapsed_secs - charge_time_secs);
+            }
+            for event in &mut events {
+                event.time_secs = Self::normalize_zero(event.time_secs - charge_time_secs);
+            }
+            self.events = events;
+            cx.notify();
+            return;
+        }
+
         if self.events != events {
             self.events = events;
             cx.notify();
@@ -825,9 +887,26 @@ impl Emberwake {
     }
 
     fn mark_preset_event(&mut self, preset: RoastEventPreset, cx: &mut Context<Self>) {
+        if self.state == AppState::Recording
+            && let Some(started_at) = self.recording_started_at
+        {
+            let live_secs = cx
+                .background_executor()
+                .now()
+                .saturating_duration_since(started_at)
+                .as_secs();
+            self.elapsed_secs = self.elapsed_secs.max(live_secs);
+        }
+
         let name = preset.label();
-        let time_secs = self.elapsed_secs as f64;
         let temperature_c = self.current_event_temperature_c();
+        let time_secs = if preset == RoastEventPreset::Charge {
+            let charge_delta = self.roast_time_secs();
+            self.rebase_roast_time(charge_delta);
+            0.0
+        } else {
+            self.roast_time_secs()
+        };
 
         if let Some(existing) = self
             .events
@@ -867,7 +946,7 @@ impl Emberwake {
         }
 
         let initial_events = self.events.clone();
-        let default_time_secs = self.elapsed_secs as f64;
+        let default_time_secs = self.roast_time_secs();
         let default_temp_c = self.current_event_temperature_c();
         let emberwake = cx.weak_entity();
         let form = cx.new(|cx| {
@@ -1024,33 +1103,66 @@ impl Emberwake {
             .child(self.menu_bar.clone())
     }
 
-    fn start_polling(&mut self, cx: &mut Context<Self>) {
+    fn start_polling(&mut self, poll_anchor: Instant, cx: &mut Context<Self>) {
         self.poll_session_id = self.poll_session_id.wrapping_add(1);
         let poll_session = self.poll_session_id;
         let source = Arc::clone(&self.source);
 
         self.poll_task = Some(cx.spawn(async move |this, cx| {
+            let mut scheduled_at = poll_anchor;
+            let mut next_deadline = poll_anchor + POLL_INTERVAL;
             loop {
                 let reader = Arc::clone(&source);
-                let snapshot = cx
+                let bg_exec = cx.background_executor().clone();
+                let (snapshot, poll_started_at) = cx
                     .background_executor()
                     .spawn(async move {
+                        #[cfg(test)]
+                        {
+                            let started_and_delay = reader
+                                .lock()
+                                .ok()
+                                .map(|mut g| (bg_exec.now(), g.simulated_read_delay()));
+                            if let Some((started, delay)) = started_and_delay
+                                && !delay.is_zero()
+                            {
+                                bg_exec.timer(delay).await;
+                                let snap = match reader.lock() {
+                                    Ok(mut guard) => guard.read_temperatures(),
+                                    Err(_) => KapokSnapshot::port_failure(
+                                        DEFAULT_PORT_NAME,
+                                        "Reader lock poisoned",
+                                    ),
+                                };
+                                return (snap, started);
+                            }
+                        }
+
                         match reader.lock() {
-                            Ok(mut guard) => guard.read_temperatures(),
-                            Err(_) => KapokSnapshot::port_failure(
-                                DEFAULT_PORT_NAME,
-                                "Reader lock poisoned",
+                            Ok(mut guard) => {
+                                let started = bg_exec.now();
+                                (guard.read_temperatures(), started)
+                            }
+                            Err(_) => (
+                                KapokSnapshot::port_failure(
+                                    DEFAULT_PORT_NAME,
+                                    "Reader lock poisoned",
+                                ),
+                                bg_exec.now(),
                             ),
                         }
                     })
                     .await;
+
+                let sample_started_at = poll_started_at.max(scheduled_at);
+                let poll_completed_at = cx.background_executor().now().max(sample_started_at);
 
                 let should_continue = this
                     .update(cx, |view, cx| {
                         if view.state == AppState::Idle || view.poll_session_id != poll_session {
                             return false;
                         }
-                        view.apply_snapshot(snapshot);
+                        view.apply_snapshot(snapshot, sample_started_at, poll_completed_at);
                         cx.notify();
                         true
                     })
@@ -1060,18 +1172,37 @@ impl Emberwake {
                     break;
                 }
 
-                cx.background_executor().timer(POLL_INTERVAL).await;
+                let now = cx.background_executor().now();
+                while next_deadline <= now {
+                    next_deadline += POLL_INTERVAL;
+                }
+                let wait = next_deadline.saturating_duration_since(now);
+                cx.background_executor().timer(wait).await;
+                scheduled_at = next_deadline;
+                next_deadline += POLL_INTERVAL;
             }
         }));
     }
 
-    fn start_roast_timer(&mut self, cx: &mut Context<Self>) {
+    fn start_roast_timer(&mut self, started_at: Instant, cx: &mut Context<Self>) {
         self.roast_session_id = self.roast_session_id.wrapping_add(1);
         let roast_session = self.roast_session_id;
 
         self.timer_task = Some(cx.spawn(async move |this, cx| {
+            let mut next_deadline = started_at + ROAST_CLOCK_INTERVAL;
             loop {
-                cx.background_executor().timer(ROAST_CLOCK_INTERVAL).await;
+                let now = cx.background_executor().now();
+                while next_deadline <= now {
+                    next_deadline += ROAST_CLOCK_INTERVAL;
+                }
+                let wait = next_deadline.saturating_duration_since(now);
+                cx.background_executor().timer(wait).await;
+                let fired_deadline = next_deadline;
+                next_deadline += ROAST_CLOCK_INTERVAL;
+
+                let tick_now = cx.background_executor().now().max(fired_deadline);
+                let actual_secs = tick_now.saturating_duration_since(started_at).as_secs();
+
                 let should_continue = this
                     .update(cx, |view, cx| {
                         if view.state != AppState::Recording
@@ -1079,7 +1210,7 @@ impl Emberwake {
                         {
                             return false;
                         }
-                        view.elapsed_secs = view.elapsed_secs.saturating_add(1);
+                        view.elapsed_secs = view.elapsed_secs.max(actual_secs);
                         cx.notify();
                         true
                     })
@@ -1104,7 +1235,8 @@ impl Emberwake {
             BAUD_RATE,
             POLL_INTERVAL.as_secs()
         );
-        self.start_polling(cx);
+        let now = cx.background_executor().now();
+        self.start_polling(now, cx);
         cx.notify();
     }
 
@@ -1116,6 +1248,7 @@ impl Emberwake {
         self.state = AppState::Idle;
         self.poll_session_id = self.poll_session_id.wrapping_add(1);
         self.roast_session_id = self.roast_session_id.wrapping_add(1);
+        self.recording_started_at = None;
         self.poll_task = None;
         self.timer_task = None;
         self.latest = None;
@@ -1138,8 +1271,11 @@ impl Emberwake {
         if self.state != AppState::Connected {
             return;
         }
+        let started_at = cx.background_executor().now();
         self.state = AppState::Recording;
+        self.recording_started_at = Some(started_at);
         self.elapsed_secs = 0;
+        self.charge_offset_secs = 0.0;
         self.sample_count = 0;
         self.samples.clear();
         self.events.clear();
@@ -1151,8 +1287,8 @@ impl Emberwake {
             POLL_INTERVAL.as_secs()
         );
 
-        self.start_roast_timer(cx);
-        self.start_polling(cx);
+        self.start_roast_timer(started_at, cx);
+        self.start_polling(started_at, cx);
         cx.notify();
     }
 
@@ -1163,6 +1299,7 @@ impl Emberwake {
         }
         self.state = AppState::Connected;
         self.roast_session_id = self.roast_session_id.wrapping_add(1);
+        self.recording_started_at = None;
         self.timer_task = None;
 
         println!("Roast recording: stopped (Connected)");
@@ -1174,7 +1311,9 @@ impl Emberwake {
         if self.state != AppState::Connected {
             return;
         }
+        self.recording_started_at = None;
         self.elapsed_secs = 0;
+        self.charge_offset_secs = 0.0;
         self.sample_count = 0;
         self.samples.clear();
         self.events.clear();
@@ -1183,7 +1322,12 @@ impl Emberwake {
         cx.notify();
     }
 
-    fn apply_snapshot(&mut self, snapshot: KapokSnapshot) {
+    fn apply_snapshot(
+        &mut self,
+        snapshot: KapokSnapshot,
+        sample_started_at: Instant,
+        poll_completed_at: Instant,
+    ) {
         match self.state {
             AppState::Idle => {}
             AppState::Connected => {
@@ -1196,26 +1340,43 @@ impl Emberwake {
                 self.latest = Some(snapshot);
             }
             AppState::Recording => {
-                let elapsed_secs = self.sample_count as f64 * POLL_INTERVAL.as_secs_f64();
-                self.elapsed_secs = self.elapsed_secs.max(elapsed_secs.round() as u64);
+                let raw_elapsed_secs = self.recording_started_at.map_or_else(
+                    || self.sample_count as f64 * POLL_INTERVAL.as_secs_f64(),
+                    |started_at| {
+                        sample_started_at
+                            .saturating_duration_since(started_at)
+                            .as_secs_f64()
+                    },
+                );
+                let completed_secs = self.recording_started_at.map_or_else(
+                    || raw_elapsed_secs.round() as u64,
+                    |started_at| {
+                        poll_completed_at
+                            .saturating_duration_since(started_at)
+                            .as_secs()
+                    },
+                );
+                self.elapsed_secs = self.elapsed_secs.max(completed_secs);
                 self.sample_count = self.sample_count.saturating_add(1);
+                let roast_elapsed_secs =
+                    Self::normalize_zero(raw_elapsed_secs - self.charge_offset_secs);
                 println!(
                     "Sample #{} ({}): ET={}, BT={}, Inlet={}",
                     self.sample_count,
-                    format_roast_time(elapsed_secs),
+                    format_roast_time(roast_elapsed_secs),
                     format_temperature(Some(&snapshot.et)),
                     format_temperature(Some(&snapshot.bt)),
                     format_temperature(Some(&snapshot.inlet)),
                 );
                 self.samples
-                    .push(RoastSample::from_snapshot(elapsed_secs, &snapshot));
+                    .push(RoastSample::from_snapshot(roast_elapsed_secs, &snapshot));
                 self.latest = Some(snapshot);
             }
         }
     }
 
     fn render_roast_time_card(&self, cx: &App) -> impl IntoElement {
-        let time_text = format_roast_time(self.elapsed_secs as f64);
+        let time_text = format_roast_time(self.roast_time_secs());
         let subtitle_text = match self.state {
             AppState::Recording => "Elapsed",
             AppState::Idle | AppState::Connected => {
@@ -1473,7 +1634,7 @@ impl Emberwake {
     fn render_roasting_phases(&self, cx: &App) -> impl IntoElement {
         let phase_metrics = compute_roast_phases(
             &self.events,
-            self.elapsed_secs as f64,
+            self.roast_time_secs(),
             self.current_roast_temperature_c(),
         );
 
@@ -3753,5 +3914,315 @@ mod tests {
             }
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn charge_event_rebases_roast_start_time_to_zero_and_previous_samples_to_negative(
+        cx: &mut TestAppContext,
+    ) {
+        let scripted = ScriptedSource {
+            snapshots: VecDeque::from([
+                // Connected poll (On)
+                KapokSnapshot {
+                    et: Ok(200.0),
+                    bt: Ok(194.0),
+                    inlet: Ok(245.0),
+                    port_error: None,
+                },
+                // Pre-charge sample #1 (00:00 -> will rebase to -00:08)
+                KapokSnapshot {
+                    et: Ok(201.0),
+                    bt: Ok(195.0),
+                    inlet: Ok(246.0),
+                    port_error: None,
+                },
+                // Pre-charge sample #2 (00:03 -> will rebase to -00:05)
+                KapokSnapshot {
+                    et: Ok(202.0),
+                    bt: Ok(196.0),
+                    inlet: Ok(247.0),
+                    port_error: None,
+                },
+                // Pre-charge sample #3 (00:06 -> will rebase to -00:02; Charge occurs at 00:08)
+                KapokSnapshot {
+                    et: Ok(203.0),
+                    bt: Ok(197.0),
+                    inlet: Ok(248.0),
+                    port_error: None,
+                },
+                // Post-charge sample #4 (raw 00:09 -> rebased 00:01 after Charge)
+                KapokSnapshot {
+                    et: Ok(180.0),
+                    bt: Ok(162.0),
+                    inlet: Ok(250.0),
+                    port_error: None,
+                },
+                // Post-charge sample #5 (raw 00:12 -> rebased 00:04 after Charge -> Dry End)
+                KapokSnapshot {
+                    et: Ok(174.0),
+                    bt: Ok(152.0),
+                    inlet: Ok(255.0),
+                    port_error: None,
+                },
+            ]),
+            reads: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let (handle, view) = mount_test_window(cx, size(px(1080.), px(720.)), Box::new(scripted));
+
+        // 1. Connect and start recording pre-charge drum temperatures for 8 seconds (3 samples at 0s, 3s, 6s).
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("on-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("start-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+
+        // Verify pre-charge state at 00:08 before Charge occurs.
+        view.read_with(cx, |app, _| {
+            let times: Vec<f64> = app.samples.iter().map(|s| s.elapsed_secs).collect();
+            assert_eq!(times, vec![0.0, 3.0, 6.0]);
+            assert_eq!(app.roast_time_secs(), 8.0);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-time-value").value(), Some("00:08"));
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("00:06 · 3 samples")
+            );
+        })
+        .unwrap();
+
+        // 2. Click Charge at 00:08 (BT = 197.0 °C):
+        //    - Charge time becomes roast start time 00:00
+        //    - Previous samples [0.0, 3.0, 6.0] rebase to negative values [-8.0, -5.0, -2.0]
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("event-btn-charge", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-time-value").value(), Some("00:00"));
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("-00:02 · 3 samples")
+            );
+            assert_eq!(window.find("phase-time-dry").value(), Some("00:00"));
+            assert_eq!(window.find("phase-pct-dry").value(), Some("0.0%"));
+            assert_eq!(window.find("phase-temp-dry").value(), Some("0.0 °C"));
+        })
+        .unwrap();
+
+        view.read_with(cx, |app, _| {
+            let times: Vec<f64> = app.samples.iter().map(|s| s.elapsed_secs).collect();
+            assert_eq!(times, vec![-8.0, -5.0, -2.0]);
+            assert_eq!(app.events, vec![RoastEvent::new("Charge", 0.0, 197.0)]);
+            assert_eq!(app.roast_time_secs(), 0.0);
+        });
+
+        // 3. Advance 1s (raw 00:09 -> rebased 00:01): Sample #4 is recorded at +1.0s (00:01).
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-time-value").value(), Some("00:01"));
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("00:01 · 4 samples")
+            );
+            assert_eq!(window.find("phase-time-dry").value(), Some("00:01"));
+            assert_eq!(window.find("phase-pct-dry").value(), Some("100.0%"));
+            assert_eq!(window.find("phase-temp-dry").value(), Some("-35.0 °C"));
+        })
+        .unwrap();
+
+        // 4. Advance 3s (raw 00:12 -> rebased 00:04): Sample #5 recorded at +4.0s, mark Dry End.
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("event-btn-dry-end", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-time-value").value(), Some("00:04"));
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("00:04 · 5 samples")
+            );
+            assert_eq!(window.find("phase-time-dry").value(), Some("00:04"));
+            assert_eq!(window.find("phase-pct-dry").value(), Some("100.0%"));
+            assert_eq!(window.find("phase-temp-dry").value(), Some("-45.0 °C"));
+            window.hover("roast-chart-canvas", cx);
+        })
+        .unwrap();
+
+        view.read_with(cx, |app, _| {
+            let times: Vec<f64> = app.samples.iter().map(|s| s.elapsed_secs).collect();
+            assert_eq!(times, vec![-8.0, -5.0, -2.0, 1.0, 4.0]);
+            assert_eq!(
+                app.events,
+                vec![
+                    RoastEvent::new("Charge", 0.0, 197.0),
+                    RoastEvent::new("Dry End", 4.0, 152.0),
+                ]
+            );
+        });
+
+        // 5. Stop -> Reset clears charge offset along with samples, events, and timer.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("stop-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("reset-button", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-time-value").value(), Some("00:00"));
+            assert_eq!(window.find("roast-time-sub").value(), Some("Ready"));
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("00:00 · 0 samples")
+            );
+        })
+        .unwrap();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.charge_offset_secs, 0.0);
+            assert_eq!(app.roast_time_secs(), 0.0);
+            assert!(app.samples.is_empty());
+            assert!(app.events.is_empty());
+        });
+    }
+
+    struct SlowSerialSource {
+        delays: VecDeque<Duration>,
+        default_delay: Duration,
+        next_bt: f64,
+    }
+
+    impl TemperatureSource for SlowSerialSource {
+        fn read_temperatures(&mut self) -> KapokSnapshot {
+            let bt = self.next_bt;
+            self.next_bt += 1.0;
+            KapokSnapshot {
+                et: Ok(bt + 15.0),
+                bt: Ok(bt),
+                inlet: Ok(bt + 55.0),
+                port_error: None,
+            }
+        }
+
+        fn close(&mut self) {}
+
+        fn simulated_read_delay(&mut self) -> Duration {
+            self.delays.pop_front().unwrap_or(self.default_delay)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn slow_and_overrunning_serial_polls_do_not_accumulate_drift_between_events_and_curve(
+        cx: &mut TestAppContext,
+    ) {
+        // 1. Simulate a slow RS-485 bus where every 3-channel poll takes 1.2s (plus one 4.2s overrun stall).
+        //    Poll #0 is Connected ('On': 0ms), then Recording polls:
+        //    - Recording Poll #1 at 0.0s takes 1.2s (finishes at 1.2s) -> Sample @ 0.0s
+        //    - Recording Poll #2..#11 at 3.0s..30.0s each take 1.2s -> Samples @ 3.0s..30.0s
+        //    - Charge clicked right after Poll #11 finishes at 31.2s (or at 30.0s before Poll #11 finishes)
+        //    - Recording Poll #12 at 33.0s stalls for 4.2s (finishes at 37.2s, skipping 36.0s slot)
+        //    - Recording Poll #13 resumes on grid at 39.0s (takes 1.2s, finishes at 40.2s)
+        let mut delays = VecDeque::new();
+        delays.push_back(Duration::ZERO); // Connected poll on 'On'
+        for _ in 0..11 {
+            delays.push_back(Duration::from_millis(1200)); // Recording polls @ 0s..=30s
+        }
+        delays.push_back(Duration::from_millis(4200)); // Overrun stall @ 33s -> finishes @ 37.2s
+        delays.push_back(Duration::from_millis(200)); // Recovery poll @ 39s -> finishes @ 39.2s
+
+        let slow_source = SlowSerialSource {
+            delays,
+            default_delay: Duration::from_millis(1200),
+            next_bt: 150.0,
+        };
+
+        let (handle, view) =
+            mount_test_window(cx, size(px(1080.), px(720.)), Box::new(slow_source));
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("on-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("start-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Advance 30.0s -> 10 full 3s intervals elapsed; Poll #11 starts at 30.0s and finishes at 31.2s.
+        // At 30.0s, click Charge: elapsed_secs == 30, samples #1..#10 (0.0..=27.0) are already recorded,
+        // and in-flight Poll #11 (started at 30.0s) completes at 31.2s right at rebased 0.0s!
+        cx.executor().advance_clock(Duration::from_secs(30));
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-time-value").value(), Some("00:30"));
+            window.click("event-btn-charge", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-time-value").value(), Some("00:00"));
+        })
+        .unwrap();
+
+        // Advance 9.5s (total 39.5s since Start = 9.5s since Charge):
+        // - At 31.2s: in-flight Poll #11 (started @ 30.0s) completes -> rebased 0.0s
+        // - At 33.0s: Poll #12 starts (rebased 3.0s) and stalls 4.2s until 37.2s (skipping 36.0s)
+        // - At 39.0s: Poll #13 starts (rebased 9.0s) and finishes at 39.2s!
+        cx.executor().advance_clock(Duration::from_millis(9500));
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            // Mark Dry End at 39.5s (roast clock = 00:09, latest curve point = 00:09 -> 0s drift!).
+            window.click("event-btn-dry-end", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-time-value").value(), Some("00:09"));
+            assert_eq!(
+                window.find("roast-chart-summary").value(),
+                Some("00:09 · 13 samples")
+            );
+            assert_eq!(window.find("phase-time-dry").value(), Some("00:09"));
+        })
+        .unwrap();
+
+        view.read_with(cx, |app, _| {
+            let sample_times: Vec<f64> = app.samples.iter().map(|s| s.elapsed_secs).collect();
+            assert_eq!(
+                sample_times,
+                vec![
+                    -30.0, -27.0, -24.0, -21.0, -18.0, -15.0, -12.0, -9.0, -6.0, -3.0, 0.0, 3.0,
+                    9.0,
+                ]
+            );
+            let dry_end = app
+                .events
+                .iter()
+                .find(|ev| ev.name == "Dry End")
+                .expect("Dry End event marked");
+            let latest_curve_secs = app.samples.last().unwrap().elapsed_secs;
+            assert_eq!(dry_end.time_secs, 9.0);
+            assert_eq!(latest_curve_secs, 9.0);
+        });
     }
 }
