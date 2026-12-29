@@ -21,9 +21,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::chart::{
-    ChartAxisConfig, RoastEvent, RoastEventPreset, RoastProfilePlot, RoastSample, event_accent,
-    format_event_temp_value, format_minutes_value, format_roast_time, format_temp_value,
-    parse_roast_time_input,
+    ChartAxisConfig, RoastEvent, RoastEventPreset, RoastPhase, RoastPhaseMetrics,
+    RoastProfilePlot, RoastSample, compute_roast_phases, event_accent, format_event_temp_value,
+    format_minutes_value, format_phase_percentage, format_phase_temp_diff, format_phase_time,
+    format_roast_time, format_temp_value, parse_roast_time_input, phase_accent,
 };
 use crate::kapok::{
     BAUD_RATE, DEFAULT_PORT_NAME, KapokChannel, KapokSerialReader, KapokSnapshot, POLL_INTERVAL,
@@ -785,22 +786,22 @@ impl Emberwake {
         }
     }
 
-    fn current_event_temperature_c(&self) -> f64 {
+    fn current_roast_temperature_c(&self) -> Option<f64> {
         let finite_ok =
             |res: &Result<f64, String>| res.as_ref().ok().copied().filter(|v| v.is_finite());
 
         if let Some(snap) = &self.latest
             && let Some(bt) = finite_ok(&snap.bt)
         {
-            return bt;
+            return Some(bt);
         }
         if let Some(bt) = self.samples.iter().rev().find_map(|s| s.bt) {
-            return bt;
+            return Some(bt);
         }
         if let Some(snap) = &self.latest
             && let Some(fallback) = finite_ok(&snap.et).or_else(|| finite_ok(&snap.inlet))
         {
-            return fallback;
+            return Some(fallback);
         }
         if let Some(fallback) = self
             .samples
@@ -808,9 +809,13 @@ impl Emberwake {
             .rev()
             .find_map(|s| s.et.or(s.inlet))
         {
-            return fallback;
+            return Some(fallback);
         }
-        0.0
+        None
+    }
+
+    fn current_event_temperature_c(&self) -> f64 {
+        self.current_roast_temperature_c().unwrap_or(0.0)
     }
 
     fn has_event_named(&self, name: &str) -> bool {
@@ -1381,6 +1386,142 @@ impl Emberwake {
             )
     }
 
+    fn render_phase_card(
+        &self,
+        phase: RoastPhase,
+        metrics: Option<&RoastPhaseMetrics>,
+        cx: &App,
+    ) -> impl IntoElement {
+        let time_text = format_phase_time(metrics);
+        let pct_text = format_phase_percentage(metrics);
+        let temp_diff_text = format_phase_temp_diff(metrics);
+        let is_inactive = metrics.is_none();
+        let is_live = metrics.is_some_and(|m| m.is_live);
+        let has_temp_diff = metrics.and_then(|m| m.temp_diff_c).is_some();
+        let accent = phase_accent(phase, cx);
+
+        v_flex()
+            .id(phase.card_id())
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .px_2p5()
+            .py_2()
+            .gap_1()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(if is_live {
+                accent.opacity(0.65)
+            } else {
+                cx.theme().border
+            })
+            .bg(cx.theme().background)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().size(px(8.)).rounded(px(99.)).bg(accent))
+                    .child(
+                        Label::new(phase.label())
+                            .id(phase.name_id())
+                            .text_xs()
+                            .font_semibold(),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_baseline()
+                    .gap_1p5()
+                    .child(
+                        Label::new(time_text)
+                            .id(phase.time_id())
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_base()
+                            .font_bold()
+                            .when(is_inactive, |this| {
+                                this.text_color(cx.theme().muted_foreground)
+                            }),
+                    )
+                    .child(
+                        Label::new(pct_text)
+                            .id(phase.pct_id())
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(if is_inactive {
+                                cx.theme().muted_foreground
+                            } else {
+                                accent
+                            }),
+                    ),
+            )
+            .child(
+                Label::new(temp_diff_text)
+                    .id(phase.temp_diff_id())
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .text_color(if has_temp_diff {
+                        cx.theme().secondary_foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    }),
+            )
+    }
+
+    fn render_roasting_phases(&self, cx: &App) -> impl IntoElement {
+        let phase_metrics = compute_roast_phases(
+            &self.events,
+            self.elapsed_secs as f64,
+            self.current_roast_temperature_c(),
+        );
+
+        v_flex()
+            .id("roast-phases-panel")
+            .test_support()
+            .w_full()
+            .p_3()
+            .gap_2()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().group_box)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Label::new("Roasting Phases")
+                            .id("roast-phases-header")
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        Label::new("Time · % · ΔT")
+                            .id("roast-phases-legend")
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2p5()
+                    .children([
+                        self.render_phase_card(RoastPhase::Dry, phase_metrics[0].as_ref(), cx),
+                        self.render_phase_card(
+                            RoastPhase::Maillard,
+                            phase_metrics[1].as_ref(),
+                            cx,
+                        ),
+                        self.render_phase_card(RoastPhase::Develop, phase_metrics[2].as_ref(), cx),
+                    ]),
+            )
+    }
+
     fn render_chart_legend_item(&self, channel: KapokChannel, cx: &App) -> impl IntoElement {
         let idx = channel.slave_id() as usize;
         h_flex()
@@ -1694,7 +1835,7 @@ impl Emberwake {
             .justify_center()
             .gap_3()
             .px_4()
-            .pb_8()
+            .pb_2()
             .child(
                 Label::new(status)
                     .id("roast-status")
@@ -1776,7 +1917,7 @@ impl Render for Emberwake {
                     .gap_4()
                     // Left panel: Roast Profile Chart (label on top, X = Roast Time, Y = Temperature)
                     .child(self.render_roast_profile_chart(cx))
-                    // Right column: Top-right live readings + right-side roast status text and button
+                    // Right column: Top-right live readings + roasting phases + right-side roast status text and button
                     .child(
                         v_flex()
                             .id("roast-right-panel")
@@ -1784,8 +1925,9 @@ impl Render for Emberwake {
                             .w(px(424.))
                             .flex_shrink_0()
                             .h_full()
-                            .gap_4()
+                            .gap_3()
                             .child(self.render_top_right_temperatures(cx))
+                            .child(self.render_roasting_phases(cx))
                             .child(self.render_right_controls(cx)),
                     ),
             )
@@ -1816,7 +1958,7 @@ mod tests {
         EDIT_EVENTS_DIALOG_TITLE, EDIT_EVENTS_MENU_ITEM_LABEL, Emberwake,
         format_channel_subtitle, format_temperature,
     };
-    use crate::chart::{ChartAxisConfig, RoastEvent, RoastEventPreset, RoastSample};
+    use crate::chart::{ChartAxisConfig, RoastEvent, RoastEventPreset, RoastPhase, RoastSample};
     use crate::kapok::{KapokChannel, KapokSnapshot, POLL_INTERVAL, TemperatureSource};
     use gpui_kit::base::Root;
     use gpui_kit::component::WindowExt as _;
@@ -3325,5 +3467,291 @@ mod tests {
         view.read_with(cx, |app, _| {
             assert!(app.events.is_empty());
         });
+    }
+
+    #[gpui_kit::test]
+    fn displays_roasting_phases_below_temperatures_on_right_panel_and_updates_live_and_completed_phases(
+        cx: &mut TestAppContext,
+    ) {
+        let scripted = ScriptedSource {
+            snapshots: VecDeque::from([
+                // Connected poll (On)
+                KapokSnapshot {
+                    et: Ok(195.0),
+                    bt: Ok(185.0),
+                    inlet: Ok(240.0),
+                    port_error: None,
+                },
+                // Recording sample #1 (00:00 -> Charge marked at 180.0 °C)
+                KapokSnapshot {
+                    et: Ok(190.0),
+                    bt: Ok(180.0),
+                    inlet: Ok(235.0),
+                    port_error: None,
+                },
+                // Recording sample #2 (00:03 -> ongoing Dry at 150.0 °C)
+                KapokSnapshot {
+                    et: Ok(168.0),
+                    bt: Ok(150.0),
+                    inlet: Ok(245.0),
+                    port_error: None,
+                },
+                // Recording sample #3 (00:06 -> Dry End marked at 155.0 °C)
+                KapokSnapshot {
+                    et: Ok(176.0),
+                    bt: Ok(155.0),
+                    inlet: Ok(252.0),
+                    port_error: None,
+                },
+                // Recording sample #4 (00:09 -> ongoing Maillard at 182.5 °C)
+                KapokSnapshot {
+                    et: Ok(202.0),
+                    bt: Ok(182.5),
+                    inlet: Ok(265.0),
+                    port_error: None,
+                },
+                // Recording sample #5 (00:12 -> 1st Crack marked at 196.0 °C)
+                KapokSnapshot {
+                    et: Ok(215.0),
+                    bt: Ok(196.0),
+                    inlet: Ok(272.0),
+                    port_error: None,
+                },
+                // Recording sample #6 (00:15 -> ongoing Develop, then Drop marked at 208.4 °C)
+                KapokSnapshot {
+                    et: Ok(226.0),
+                    bt: Ok(208.4),
+                    inlet: Ok(278.0),
+                    port_error: None,
+                },
+                // Recording sample #7 (00:18 -> post-Drop cooldown at 170.0 °C)
+                KapokSnapshot {
+                    et: Ok(185.0),
+                    bt: Ok(170.0),
+                    inlet: Ok(210.0),
+                    port_error: None,
+                },
+            ]),
+            reads: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let win_width = px(1080.);
+        let win_height = px(720.);
+        let (handle, _view) =
+            mount_test_window(cx, size(win_width, win_height), Box::new(scripted));
+
+        // 1. Verify layout: Roasting Phases panel sits on the right panel strictly below the
+        //    temperature readings and above the roast controls, displaying Dry, Maillard, Develop.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            let chart_panel = window.find("roast-chart-panel");
+            let right_panel = window.find("roast-right-panel");
+            let temp_panel = window.find("top-right-readings");
+            let phases_panel = window.find("roast-phases-panel");
+            let controls_panel = window.find("roast-controls");
+
+            assert!(phases_panel.visible());
+            assert_eq!(
+                window.find("roast-phases-header").value(),
+                Some("Roasting Phases")
+            );
+            assert!(
+                phases_panel.bounds().center().x > win_width * 0.5,
+                "expected phases panel on right half, got {:?}",
+                phases_panel.bounds()
+            );
+            assert!(
+                phases_panel.bounds().left() >= chart_panel.bounds().right(),
+                "expected phases panel ({:?}) to the right of chart panel ({:?})",
+                phases_panel.bounds(),
+                chart_panel.bounds()
+            );
+            assert!(
+                phases_panel.bounds().left() >= right_panel.bounds().left()
+                    && phases_panel.bounds().right() <= right_panel.bounds().right(),
+                "expected phases panel ({:?}) inside right panel ({:?})",
+                phases_panel.bounds(),
+                right_panel.bounds()
+            );
+            assert!(
+                phases_panel.bounds().top() >= temp_panel.bounds().bottom(),
+                "expected phases panel ({:?}) below temperatures panel ({:?})",
+                phases_panel.bounds(),
+                temp_panel.bounds()
+            );
+            for idx in 1usize..=3 {
+                let ch_card = window.find(("channel-card", idx));
+                assert!(
+                    phases_panel.bounds().top() >= ch_card.bounds().bottom(),
+                    "expected phases panel ({:?}) below channel card #{idx} ({:?})",
+                    phases_panel.bounds(),
+                    ch_card.bounds()
+                );
+            }
+            assert!(
+                phases_panel.bounds().bottom() <= controls_panel.bounds().top(),
+                "expected phases panel ({:?}) above controls panel ({:?})",
+                phases_panel.bounds(),
+                controls_panel.bounds()
+            );
+
+            let mut prev_right = px(0.);
+            for phase in RoastPhase::ALL {
+                let card = window.find(phase.card_id());
+                assert!(card.visible());
+                assert!(
+                    card.bounds().left() >= prev_right,
+                    "expected {} card ({:?}) to the right of {:?}",
+                    phase.label(),
+                    card.bounds(),
+                    prev_right
+                );
+                prev_right = card.bounds().right();
+
+                assert_eq!(window.find(phase.name_id()).value(), Some(phase.label()));
+                assert_eq!(window.find(phase.time_id()).value(), Some("--:--"));
+                assert_eq!(window.find(phase.pct_id()).value(), Some("--.-%"));
+                assert_eq!(window.find(phase.temp_diff_id()).value(), Some("--.- °C"));
+            }
+        })
+        .unwrap();
+
+        // 2. Connect -> Start recording at 00:00 (BT = 180.0 °C) -> Click Charge.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("on-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("start-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("event-btn-charge", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("phase-time-dry").value(), Some("00:00"));
+            assert_eq!(window.find("phase-pct-dry").value(), Some("0.0%"));
+            assert_eq!(window.find("phase-temp-dry").value(), Some("0.0 °C"));
+            assert_eq!(window.find("phase-time-maillard").value(), Some("--:--"));
+            assert_eq!(window.find("phase-time-develop").value(), Some("--:--"));
+        })
+        .unwrap();
+
+        // 3. Advance 1s (clock tick between 3s sensor polls) -> Dry updates live time & ratio;
+        //    then advance remaining 2s -> 00:03 (BT = 150.0 °C) without Dry End.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("phase-time-dry").value(), Some("00:01"));
+            assert_eq!(window.find("phase-pct-dry").value(), Some("100.0%"));
+            assert_eq!(window.find("phase-temp-dry").value(), Some("0.0 °C"));
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("phase-time-dry").value(), Some("00:03"));
+            assert_eq!(window.find("phase-pct-dry").value(), Some("100.0%"));
+            assert_eq!(window.find("phase-temp-dry").value(), Some("-30.0 °C"));
+            assert_eq!(window.find("phase-time-maillard").value(), Some("--:--"));
+            assert_eq!(window.find("phase-pct-maillard").value(), Some("--.-%"));
+            assert_eq!(window.find("phase-temp-maillard").value(), Some("--.- °C"));
+        })
+        .unwrap();
+
+        // 4. Advance 3s -> 00:06 (BT = 155.0 °C) -> Click Dry End, then advance 3s -> 00:09 (BT = 182.5 °C).
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("event-btn-dry-end", cx);
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Dry completed: 00:06 of 00:09 = 66.7%, 155.0 - 180.0 = -25.0 °C
+            assert_eq!(window.find("phase-time-dry").value(), Some("00:06"));
+            assert_eq!(window.find("phase-pct-dry").value(), Some("66.7%"));
+            assert_eq!(window.find("phase-temp-dry").value(), Some("-25.0 °C"));
+            // Maillard live: 00:03 of 00:09 = 33.3%, 182.5 - 155.0 = +27.5 °C
+            assert_eq!(window.find("phase-time-maillard").value(), Some("00:03"));
+            assert_eq!(window.find("phase-pct-maillard").value(), Some("33.3%"));
+            assert_eq!(window.find("phase-temp-maillard").value(), Some("+27.5 °C"));
+            // Develop not started yet
+            assert_eq!(window.find("phase-time-develop").value(), Some("--:--"));
+        })
+        .unwrap();
+
+        // 5. Advance 3s -> 00:12 (BT = 196.0 °C) -> Click 1st Crack, then advance 3s -> 00:15 (BT = 208.4 °C).
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("event-btn-1st-crack", cx);
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Dry: 00:06 of 00:15 = 40.0%, -25.0 °C
+            assert_eq!(window.find("phase-time-dry").value(), Some("00:06"));
+            assert_eq!(window.find("phase-pct-dry").value(), Some("40.0%"));
+            assert_eq!(window.find("phase-temp-dry").value(), Some("-25.0 °C"));
+            // Maillard: 00:06 of 00:15 = 40.0%, 196.0 - 155.0 = +41.0 °C
+            assert_eq!(window.find("phase-time-maillard").value(), Some("00:06"));
+            assert_eq!(window.find("phase-pct-maillard").value(), Some("40.0%"));
+            assert_eq!(window.find("phase-temp-maillard").value(), Some("+41.0 °C"));
+            // Develop live: 00:03 of 00:15 = 20.0%, 208.4 - 196.0 = +12.4 °C
+            assert_eq!(window.find("phase-time-develop").value(), Some("00:03"));
+            assert_eq!(window.find("phase-pct-develop").value(), Some("20.0%"));
+            assert_eq!(window.find("phase-temp-develop").value(), Some("+12.4 °C"));
+
+            // 6. Click Drop at 00:15 (BT = 208.4 °C) to lock Develop phase.
+            window.click("event-btn-drop", cx);
+        })
+        .unwrap();
+
+        // Advancing another 3s -> 00:18 (BT = 170.0 °C) preserves locked completed phases.
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("phase-time-dry").value(), Some("00:06"));
+            assert_eq!(window.find("phase-pct-dry").value(), Some("40.0%"));
+            assert_eq!(window.find("phase-temp-dry").value(), Some("-25.0 °C"));
+            assert_eq!(window.find("phase-time-maillard").value(), Some("00:06"));
+            assert_eq!(window.find("phase-pct-maillard").value(), Some("40.0%"));
+            assert_eq!(window.find("phase-temp-maillard").value(), Some("+41.0 °C"));
+            assert_eq!(window.find("phase-time-develop").value(), Some("00:03"));
+            assert_eq!(window.find("phase-pct-develop").value(), Some("20.0%"));
+            assert_eq!(window.find("phase-temp-develop").value(), Some("+12.4 °C"));
+
+            // 7. Stop -> Reset clears all phases back to placeholders.
+            window.click("stop-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("reset-button", cx);
+            window.render_frame(cx);
+            for phase in RoastPhase::ALL {
+                assert_eq!(window.find(phase.time_id()).value(), Some("--:--"));
+                assert_eq!(window.find(phase.pct_id()).value(), Some("--.-%"));
+                assert_eq!(window.find(phase.temp_diff_id()).value(), Some("--.- °C"));
+            }
+        })
+        .unwrap();
     }
 }
