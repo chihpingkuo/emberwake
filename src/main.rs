@@ -10,9 +10,10 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     dialog::DialogFooter,
     h_flex,
-    input::{InputEvent, InputState, NumberInput},
+    input::{Input, InputEvent, InputState, NumberInput},
     label::Label,
     menu::AppMenuBar,
+    scroll::ScrollableElement as _,
     tag::Tag,
     v_flex,
 };
@@ -20,27 +21,30 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::chart::{
-    ChartAxisConfig, RoastProfilePlot, RoastSample, format_minutes_value, format_roast_time,
-    format_temp_value,
+    ChartAxisConfig, RoastEvent, RoastEventPreset, RoastProfilePlot, RoastSample, event_accent,
+    format_event_temp_value, format_minutes_value, format_roast_time, format_temp_value,
+    parse_roast_time_input,
 };
 use crate::kapok::{
     BAUD_RATE, DEFAULT_PORT_NAME, KapokChannel, KapokSerialReader, KapokSnapshot, POLL_INTERVAL,
     TemperatureSource,
 };
 
-actions!(emberwake, [OpenAxisConfig]);
+actions!(emberwake, [OpenAxisConfig, OpenEditEvents]);
 
 pub(crate) const CONFIG_MENU_LABEL: &str = "Config";
 pub(crate) const AXIS_CONFIG_MENU_ITEM_LABEL: &str = "Chart Axis Range...";
 pub(crate) const AXIS_CONFIG_DIALOG_TITLE: &str = "Chart Axis Range";
+pub(crate) const EDIT_EVENTS_MENU_ITEM_LABEL: &str = "Edit Events...";
+pub(crate) const EDIT_EVENTS_DIALOG_TITLE: &str = "Edit Events";
 
 const ROAST_CLOCK_INTERVAL: Duration = Duration::from_secs(1);
 
 fn build_app_menus() -> Vec<Menu> {
-    vec![Menu::new(CONFIG_MENU_LABEL).items([MenuItem::action(
-        AXIS_CONFIG_MENU_ITEM_LABEL,
-        OpenAxisConfig,
-    )])]
+    vec![Menu::new(CONFIG_MENU_LABEL).items([
+        MenuItem::action(AXIS_CONFIG_MENU_ITEM_LABEL, OpenAxisConfig),
+        MenuItem::action(EDIT_EVENTS_MENU_ITEM_LABEL, OpenEditEvents),
+    ])]
 }
 
 fn configure_app_menus(cx: &mut App) {
@@ -333,6 +337,379 @@ impl Render for AxisConfigForm {
     }
 }
 
+struct EventDraftRow {
+    row_id: usize,
+    name_input: Entity<InputState>,
+    time_input: Entity<InputState>,
+    temp_input: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct EditEventsForm {
+    emberwake: WeakEntity<Emberwake>,
+    rows: Vec<EventDraftRow>,
+    next_row_id: usize,
+    default_time_secs: f64,
+    default_temp_c: f64,
+    error_message: Option<String>,
+    error_inputs: Option<Vec<[SharedString; 3]>>,
+}
+
+impl EditEventsForm {
+    fn new(
+        initial_events: &[RoastEvent],
+        default_time_secs: f64,
+        default_temp_c: f64,
+        emberwake: WeakEntity<Emberwake>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self {
+            emberwake,
+            rows: Vec::with_capacity(initial_events.len()),
+            next_row_id: 0,
+            default_time_secs,
+            default_temp_c,
+            error_message: None,
+            error_inputs: None,
+        };
+        for event in initial_events {
+            let row = this.build_row(event, window, cx);
+            this.rows.push(row);
+        }
+        this
+    }
+
+    fn current_input_values(&self, cx: &App) -> Vec<[SharedString; 3]> {
+        self.rows
+            .iter()
+            .map(|row| {
+                [
+                    row.name_input.read(cx).value(),
+                    row.time_input.read(cx).value(),
+                    row.temp_input.read(cx).value(),
+                ]
+            })
+            .collect()
+    }
+
+    fn set_error(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.error_inputs = Some(self.current_input_values(cx));
+        self.error_message = Some(msg);
+        cx.notify();
+    }
+
+    fn clear_error(&mut self) {
+        self.error_message = None;
+        self.error_inputs = None;
+    }
+
+    fn build_row(
+        &mut self,
+        event: &RoastEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> EventDraftRow {
+        let row_id = self.next_row_id;
+        self.next_row_id += 1;
+
+        let name_input = cx.new(|cx| InputState::new(window, cx).default_value(event.name.clone()));
+        let time_input = cx.new(|cx| {
+            InputState::new(window, cx).default_value(format_roast_time(event.time_secs))
+        });
+        let temp_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(format_event_temp_value(event.temperature_c))
+                .step(0.5)
+        });
+
+        let mut subscriptions = Vec::with_capacity(3);
+        for input in [&name_input, &time_input, &temp_input] {
+            subscriptions.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) && this.error_message.take().is_some() {
+                    this.error_inputs = None;
+                    cx.notify();
+                }
+            }));
+        }
+
+        EventDraftRow {
+            row_id,
+            name_input,
+            time_input,
+            temp_input,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn next_default_event_name(&self, cx: &App) -> String {
+        for preset in RoastEventPreset::ALL {
+            let exists = self.rows.iter().any(|row| {
+                row.name_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .eq_ignore_ascii_case(preset.label())
+            });
+            if !exists {
+                return preset.label().to_string();
+            }
+        }
+        format!("Event {}", self.rows.len() + 1)
+    }
+
+    fn add_event(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_event = RoastEvent::new(
+            self.next_default_event_name(cx),
+            self.default_time_secs,
+            self.default_temp_c,
+        );
+        let row = self.build_row(&default_event, window, cx);
+        let focus = row.name_input.focus_handle(cx);
+        self.rows.push(row);
+        self.clear_error();
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn remove_row(&mut self, row_id: usize, cx: &mut Context<Self>) {
+        self.rows.retain(|r| r.row_id != row_id);
+        self.clear_error();
+        cx.notify();
+    }
+
+    fn clear_all(&mut self, cx: &mut Context<Self>) {
+        self.rows.clear();
+        self.clear_error();
+        cx.notify();
+    }
+
+    fn try_apply(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut parsed_events = Vec::with_capacity(self.rows.len());
+        for (idx, row) in self.rows.iter().enumerate() {
+            let num = idx + 1;
+            let name = row.name_input.read(cx).value().trim().to_string();
+            if name.is_empty() {
+                self.set_error(format!("Event #{num}: name cannot be empty."), cx);
+                return false;
+            }
+
+            let raw_time = row.time_input.read(cx).value();
+            let time_secs = match parse_roast_time_input(&raw_time) {
+                Ok(secs) => secs,
+                Err(reason) => {
+                    self.set_error(format!("Event #{num}: {reason}"), cx);
+                    return false;
+                }
+            };
+
+            let raw_temp = row.temp_input.read(cx).value();
+            let Some(temperature_c) = raw_temp
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+            else {
+                self.set_error(
+                    format!("Event #{num}: enter a valid temperature (°C)."),
+                    cx,
+                );
+                return false;
+            };
+
+            parsed_events.push(RoastEvent::new(name, time_secs, temperature_c));
+        }
+
+        parsed_events.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+        self.clear_error();
+        let _ = self.emberwake.update(cx, |app, cx| {
+            app.set_events(parsed_events, cx);
+        });
+        cx.notify();
+        true
+    }
+}
+
+impl Render for EditEventsForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self
+            .error_inputs
+            .as_ref()
+            .is_some_and(|snapshot| *snapshot != self.current_input_values(cx))
+        {
+            self.clear_error();
+        }
+
+        let has_rows = !self.rows.is_empty();
+
+        v_flex()
+            .id("edit-events-panel")
+            .test_support()
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Label::new(
+                            "Edit marked roasting events (name, MM:SS time, and °C temperature).",
+                        )
+                        .id("edit-events-description")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        Button::new("edit-events-add")
+                            .secondary()
+                            .with_size(Size::Small)
+                            .label("+ Add Event")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_event(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_3()
+                    .gap_2()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().group_box)
+                    .when(!has_rows, |this| {
+                        this.child(
+                            Label::new(
+                                "No roasting events marked yet. Click + Add Event above or use the bottom event buttons.",
+                            )
+                            .id("edit-events-empty")
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                        )
+                    })
+                    .when(has_rows, |this| {
+                        let rows_elements: Vec<AnyElement> = self
+                            .rows
+                            .iter()
+                            .map(|row| {
+                                let row_id = row.row_id;
+                                h_flex()
+                                    .id(("edit-event-row", row_id))
+                                    .test_support()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id(("event-name-field", row_id))
+                                            .test_support()
+                                            .flex_1()
+                                            .min_w(px(120.))
+                                            .child(
+                                                Input::new(&row.name_input)
+                                                    .aria_label("Event Name"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("event-time-field", row_id))
+                                            .test_support()
+                                            .w(px(96.))
+                                            .flex_shrink_0()
+                                            .child(
+                                                Input::new(&row.time_input)
+                                                    .aria_label("Event Time (MM:SS)"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("event-temp-field", row_id))
+                                            .test_support()
+                                            .w(px(136.))
+                                            .flex_shrink_0()
+                                            .child(
+                                                NumberInput::new(&row.temp_input)
+                                                    .accessibility_label("Event Temperature (°C)")
+                                                    .suffix(
+                                                        Label::new("°C")
+                                                            .text_xs()
+                                                            .text_color(
+                                                                cx.theme().muted_foreground,
+                                                            ),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div().w(px(64.)).flex_shrink_0().child(
+                                            Button::new(("event-delete-btn", row_id))
+                                                .ghost()
+                                                .with_size(Size::Small)
+                                                .label("Delete")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.remove_row(row_id, cx);
+                                                })),
+                                        ),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect();
+
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Label::new("Name")
+                                        .flex_1()
+                                        .min_w(px(120.))
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(
+                                    Label::new("Time (MM:SS)")
+                                        .w(px(96.))
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(
+                                    Label::new("Temperature")
+                                        .w(px(136.))
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(div().w(px(64.)).flex_shrink_0()),
+                        )
+                        .child(
+                            v_flex()
+                                .id("edit-events-rows")
+                                .w_full()
+                                .max_h(px(280.))
+                                .gap_2()
+                                .overflow_y_scrollbar()
+                                .children(rows_elements),
+                        )
+                    }),
+            )
+            .when_some(self.error_message.clone(), |this, err| {
+                this.child(
+                    Label::new(err)
+                        .id("edit-events-error")
+                        .text_xs()
+                        .text_color(cx.theme().danger),
+                )
+            })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AppState {
     Idle,
@@ -361,6 +738,7 @@ struct Emberwake {
     sample_count: u64,
     latest: Option<KapokSnapshot>,
     samples: Vec<RoastSample>,
+    events: Vec<RoastEvent>,
     source: Arc<Mutex<Box<dyn TemperatureSource>>>,
     poll_task: Option<Task<()>>,
     timer_task: Option<Task<()>>,
@@ -386,6 +764,7 @@ impl Emberwake {
             sample_count: 0,
             latest: None,
             samples: Vec::new(),
+            events: Vec::new(),
             source: Arc::new(Mutex::new(source)),
             poll_task: None,
             timer_task: None,
@@ -397,6 +776,162 @@ impl Emberwake {
             self.axis_config = axis_config;
             cx.notify();
         }
+    }
+
+    fn set_events(&mut self, events: Vec<RoastEvent>, cx: &mut Context<Self>) {
+        if self.events != events {
+            self.events = events;
+            cx.notify();
+        }
+    }
+
+    fn current_event_temperature_c(&self) -> f64 {
+        let finite_ok =
+            |res: &Result<f64, String>| res.as_ref().ok().copied().filter(|v| v.is_finite());
+
+        if let Some(snap) = &self.latest
+            && let Some(bt) = finite_ok(&snap.bt)
+        {
+            return bt;
+        }
+        if let Some(bt) = self.samples.iter().rev().find_map(|s| s.bt) {
+            return bt;
+        }
+        if let Some(snap) = &self.latest
+            && let Some(fallback) = finite_ok(&snap.et).or_else(|| finite_ok(&snap.inlet))
+        {
+            return fallback;
+        }
+        if let Some(fallback) = self
+            .samples
+            .iter()
+            .rev()
+            .find_map(|s| s.et.or(s.inlet))
+        {
+            return fallback;
+        }
+        0.0
+    }
+
+    fn has_event_named(&self, name: &str) -> bool {
+        self.events
+            .iter()
+            .any(|ev| ev.name.trim().eq_ignore_ascii_case(name.trim()))
+    }
+
+    fn mark_preset_event(&mut self, preset: RoastEventPreset, cx: &mut Context<Self>) {
+        let name = preset.label();
+        let time_secs = self.elapsed_secs as f64;
+        let temperature_c = self.current_event_temperature_c();
+
+        if let Some(existing) = self
+            .events
+            .iter_mut()
+            .find(|ev| ev.name.trim().eq_ignore_ascii_case(name))
+        {
+            existing.time_secs = time_secs;
+            existing.temperature_c = temperature_c;
+        } else {
+            self.events
+                .push(RoastEvent::new(name, time_secs, temperature_c));
+        }
+        self.events
+            .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+
+        println!(
+            "Roast event marked: {} @ {} ({:.1} °C)",
+            name,
+            format_roast_time(time_secs),
+            temperature_c
+        );
+        cx.notify();
+    }
+
+    fn on_open_edit_events(
+        &mut self,
+        _: &OpenEditEvents,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_edit_events_dialog(window, cx);
+    }
+
+    fn open_edit_events_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+
+        let initial_events = self.events.clone();
+        let default_time_secs = self.elapsed_secs as f64;
+        let default_temp_c = self.current_event_temperature_c();
+        let emberwake = cx.weak_entity();
+        let form = cx.new(|cx| {
+            EditEventsForm::new(
+                &initial_events,
+                default_time_secs,
+                default_temp_c,
+                emberwake,
+                window,
+                cx,
+            )
+        });
+        let first_input = form
+            .read(cx)
+            .rows
+            .first()
+            .map(|row| row.name_input.clone());
+        let initial_focus = Cell::new(true);
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false)
+                && let Some(input) = &first_input
+            {
+                input.focus_handle(cx).focus(window, cx);
+            }
+
+            let form_for_ok = form.clone();
+            let form_for_clear = form.clone();
+            let form_for_apply = form.clone();
+
+            dialog
+                .title(EDIT_EVENTS_DIALOG_TITLE)
+                .w(px(640.))
+                .on_ok(move |_, _, cx| form_for_ok.update(cx, |f, cx| f.try_apply(cx)))
+                .child(form.clone())
+                .footer(
+                    DialogFooter::new()
+                        .w_full()
+                        .justify_between()
+                        .child(
+                            Button::new("edit-events-clear")
+                                .ghost()
+                                .label("Clear All")
+                                .on_click(move |_, _, cx| {
+                                    form_for_clear.update(cx, |f, cx| f.clear_all(cx));
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("edit-events-cancel")
+                                        .label("Cancel")
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("edit-events-apply")
+                                        .primary()
+                                        .label("Apply")
+                                        .on_click(move |_, window, cx| {
+                                            if form_for_apply.update(cx, |f, cx| f.try_apply(cx)) {
+                                                window.close_dialog(cx);
+                                            }
+                                        }),
+                                ),
+                        ),
+                )
+        });
     }
 
     fn on_open_axis_config(
@@ -602,6 +1137,7 @@ impl Emberwake {
         self.elapsed_secs = 0;
         self.sample_count = 0;
         self.samples.clear();
+        self.events.clear();
 
         println!(
             "Roast recording: started (saving & plotting {} @ {} 8N1 every {}s)",
@@ -636,6 +1172,7 @@ impl Emberwake {
         self.elapsed_secs = 0;
         self.sample_count = 0;
         self.samples.clear();
+        self.events.clear();
 
         println!("Roast chart & timer: reset");
         cx.notify();
@@ -884,7 +1421,15 @@ impl Emberwake {
             "Roast profile chart: Roast Time on x-axis, Temperature in °C on y-axis ({sample_len} samples)"
         );
         let has_plotted_points = self.samples.iter().any(RoastSample::has_any_reading);
-        let empty_hint = if self.samples.is_empty() {
+        let event_len = self.events.len();
+        let events_summary = match event_len {
+            0 => None,
+            1 => Some("1 event".to_string()),
+            n => Some(format!("{n} events")),
+        };
+        let empty_hint = if event_len > 0 {
+            None
+        } else if self.samples.is_empty() {
             match self.state {
                 AppState::Idle => {
                     Some("No roast data yet — click On, then Start to plot temperatures")
@@ -934,7 +1479,27 @@ impl Emberwake {
                                     .id("roast-chart-axis-range")
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground),
-                            ),
+                            )
+                            .when_some(events_summary, |this, ev_text| {
+                                this.child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .size(px(7.))
+                                                .rounded(px(99.))
+                                                .bg(event_accent(cx)),
+                                        )
+                                        .child(
+                                            Label::new(ev_text)
+                                                .id("roast-chart-events-summary")
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(event_accent(cx)),
+                                        ),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()
@@ -989,6 +1554,7 @@ impl Emberwake {
                             .relative()
                             .child(RoastProfilePlot::new(
                                 self.samples.clone(),
+                                self.events.clone(),
                                 self.axis_config,
                             ))
                             .when_some(empty_hint, |this, hint| {
@@ -1157,6 +1723,34 @@ impl Emberwake {
             })
             .child(controls_row)
     }
+
+    fn render_bottom_event_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .id("roast-event-buttons")
+            .test_support()
+            .w_full()
+            .flex_shrink_0()
+            .px_4()
+            .pb_3()
+            .pt_1()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .children(RoastEventPreset::ALL.map(|preset| {
+                let is_marked = self.has_event_named(preset.label());
+                let btn = Button::new(preset.button_id())
+                    .flex_1()
+                    .label(preset.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.mark_preset_event(preset, cx);
+                    }));
+                if is_marked {
+                    btn.info()
+                } else {
+                    btn.secondary()
+                }
+            }))
+    }
 }
 
 impl Render for Emberwake {
@@ -1166,6 +1760,7 @@ impl Render for Emberwake {
             .test_support()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_open_axis_config))
+            .on_action(cx.listener(Self::on_open_edit_events))
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -1176,7 +1771,7 @@ impl Render for Emberwake {
                     .w_full()
                     .min_h_0()
                     .px_4()
-                    .pb_4()
+                    .pb_2()
                     .pt_1()
                     .gap_4()
                     // Left panel: Roast Profile Chart (label on top, X = Roast Time, Y = Temperature)
@@ -1194,6 +1789,7 @@ impl Render for Emberwake {
                             .child(self.render_right_controls(cx)),
                     ),
             )
+            .child(self.render_bottom_event_buttons(cx))
     }
 }
 
@@ -1217,9 +1813,10 @@ fn main() {
 mod tests {
     use super::{
         AXIS_CONFIG_DIALOG_TITLE, AXIS_CONFIG_MENU_ITEM_LABEL, AppState, CONFIG_MENU_LABEL,
-        Emberwake, format_channel_subtitle, format_temperature,
+        EDIT_EVENTS_DIALOG_TITLE, EDIT_EVENTS_MENU_ITEM_LABEL, Emberwake,
+        format_channel_subtitle, format_temperature,
     };
-    use crate::chart::{ChartAxisConfig, RoastSample};
+    use crate::chart::{ChartAxisConfig, RoastEvent, RoastEventPreset, RoastSample};
     use crate::kapok::{KapokChannel, KapokSnapshot, POLL_INTERVAL, TemperatureSource};
     use gpui_kit::base::Root;
     use gpui_kit::component::WindowExt as _;
@@ -2420,5 +3017,313 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    fn replace_event_field_text(
+        window: &mut Window,
+        field_id: (&'static str, usize),
+        text: &str,
+        cx: &mut App,
+    ) {
+        window.within(field_id).click("input-state", cx);
+        let select_all = if cx.platform_info().is_mac() {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        window.press(select_all, cx);
+        window.press("backspace", cx);
+        window.input(text, cx);
+    }
+
+    #[gpui_kit::test]
+    fn bottom_event_buttons_mark_roasting_events_and_edit_events_dialog_edits_them(
+        cx: &mut TestAppContext,
+    ) {
+        let scripted = ScriptedSource {
+            snapshots: VecDeque::from([
+                // Connected poll (On)
+                KapokSnapshot {
+                    et: Ok(190.0),
+                    bt: Ok(180.0),
+                    inlet: Ok(230.0),
+                    port_error: None,
+                },
+                // Recording sample #1 (00:00 -> Charge)
+                KapokSnapshot {
+                    et: Ok(188.0),
+                    bt: Ok(175.0),
+                    inlet: Ok(225.0),
+                    port_error: None,
+                },
+                // Recording sample #2 (00:03 -> Dry End)
+                KapokSnapshot {
+                    et: Ok(172.0),
+                    bt: Ok(152.4),
+                    inlet: Ok(240.0),
+                    port_error: None,
+                },
+                // Recording sample #3 (00:06 -> 1st Crack)
+                KapokSnapshot {
+                    et: Ok(212.0),
+                    bt: Ok(196.8),
+                    inlet: Ok(265.0),
+                    port_error: None,
+                },
+            ]),
+            reads: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let win_width = px(1080.);
+        let win_height = px(720.);
+        let (handle, view) =
+            mount_test_window(cx, size(win_width, win_height), Box::new(scripted));
+
+        // 1. Verify the bottom row of 7 roasting event buttons sits below the chart and right panel
+        //    in the exact requested left-to-right order.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            let chart_panel = window.find("roast-chart-panel");
+            let right_panel = window.find("roast-right-panel");
+            let event_bar = window.find("roast-event-buttons");
+            assert!(event_bar.visible());
+            assert!(
+                event_bar.bounds().top() >= chart_panel.bounds().bottom(),
+                "expected event button bar ({:?}) below chart panel ({:?})",
+                event_bar.bounds(),
+                chart_panel.bounds()
+            );
+            assert!(
+                event_bar.bounds().top() >= right_panel.bounds().bottom(),
+                "expected event button bar ({:?}) below right panel ({:?})",
+                event_bar.bounds(),
+                right_panel.bounds()
+            );
+            assert!(
+                event_bar.bounds().bottom() >= win_height - px(24.),
+                "expected event button bar near bottom edge, got {:?}",
+                event_bar.bounds()
+            );
+
+            let mut prev_right = px(0.);
+            for preset in RoastEventPreset::ALL {
+                let btn_by_id = window.find(preset.button_id());
+                assert!(btn_by_id.visible());
+                let btn_by_label = window.within("roast-event-buttons").find_by_label(preset.label());
+                assert_eq!(btn_by_label.role(), Some(Role::Button));
+                assert!(
+                    btn_by_id.bounds().left() >= prev_right,
+                    "expected {} ({:?}) to the right of previous button ({:?})",
+                    preset.label(),
+                    btn_by_id.bounds(),
+                    prev_right
+                );
+                prev_right = btn_by_id.bounds().right();
+            }
+        })
+        .unwrap();
+
+        // 2. Start recording and click event buttons to mark (name, time, temperature) on the chart.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("on-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("start-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // At 00:00 (BT = 175.0 °C), click 'Charge'.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("event-btn-charge", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Advance 3s -> 00:03 (BT = 152.4 °C), click 'Dry End'.
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("event-btn-dry-end", cx);
+        })
+        .unwrap();
+
+        // Advance 3s -> 00:06 (BT = 196.8 °C), click '1st Crack'.
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("event-btn-1st-crack", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("roast-chart-events-summary").value(),
+                Some("3 events")
+            );
+            window.hover("roast-chart-canvas", cx);
+        })
+        .unwrap();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.events,
+                vec![
+                    RoastEvent::new("Charge", 0.0, 175.0),
+                    RoastEvent::new("Dry End", 3.0, 152.4),
+                    RoastEvent::new("1st Crack", 6.0, 196.8),
+                ]
+            );
+        });
+
+        // 3. Open 'Config' -> 'Edit Events...' menu item to pop up the Edit Events dialog.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.within("menu-bar").click("menu", cx);
+            let edit_item = window.find_by_label(EDIT_EVENTS_MENU_ITEM_LABEL);
+            assert!(edit_item.visible());
+            assert_eq!(edit_item.role(), Some(Role::MenuItem));
+            window.click(1usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 4. Verify marked events are pre-filled, validate bad input, edit/delete/add events, and Apply.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            let dialog = window.find_by_label(EDIT_EVENTS_DIALOG_TITLE);
+            assert_eq!(dialog.role(), Some(Role::Dialog));
+            assert!(window.find("edit-events-panel").visible());
+
+            assert_eq!(
+                window
+                    .within(("event-name-field", 0usize))
+                    .find("input-state")
+                    .value(),
+                Some("Charge")
+            );
+            assert_eq!(
+                window
+                    .within(("event-time-field", 0usize))
+                    .find("input-state")
+                    .value(),
+                Some("00:00")
+            );
+            assert_eq!(
+                window
+                    .within(("event-temp-field", 0usize))
+                    .find("input-state")
+                    .value(),
+                Some("175.0")
+            );
+            assert_eq!(
+                window
+                    .within(("event-name-field", 2usize))
+                    .find("input-state")
+                    .value(),
+                Some("1st Crack")
+            );
+            assert_eq!(
+                window
+                    .within(("event-time-field", 2usize))
+                    .find("input-state")
+                    .value(),
+                Some("00:06")
+            );
+            assert_eq!(
+                window
+                    .within(("event-temp-field", 2usize))
+                    .find("input-state")
+                    .value(),
+                Some("196.8")
+            );
+
+            // Invalid MM:SS seconds keeps dialog open and reports error.
+            replace_event_field_text(window, ("event-time-field", 2usize), "01:99", cx);
+            window.click("edit-events-apply", cx);
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(
+                window.find("edit-events-error").value(),
+                Some("Event #3: seconds in MM:SS must be less than 60.")
+            );
+
+            // Fix and customize (name, time, temperature), delete Dry End (row 1), and add Drop (row 3).
+            replace_event_field_text(
+                window,
+                ("event-name-field", 2usize),
+                "First Crack Start",
+                cx,
+            );
+            replace_event_field_text(window, ("event-time-field", 2usize), "08:45", cx);
+            assert!(window.try_find("edit-events-error").is_none());
+            replace_event_field_text(window, ("event-temp-field", 2usize), "198.5", cx);
+
+            window.click(("event-delete-btn", 1usize), cx);
+            window.click("edit-events-add", cx);
+            replace_event_field_text(window, ("event-name-field", 3usize), "Drop", cx);
+            replace_event_field_text(window, ("event-time-field", 3usize), "10:30", cx);
+            replace_event_field_text(window, ("event-temp-field", 3usize), "210.2", cx);
+
+            window.click("edit-events-apply", cx);
+            assert!(!window.has_active_dialog(cx));
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.events,
+                vec![
+                    RoastEvent::new("Charge", 0.0, 175.0),
+                    RoastEvent::new("First Crack Start", 525.0, 198.5),
+                    RoastEvent::new("Drop", 630.0, 210.2),
+                ]
+            );
+        });
+
+        // 5. Re-open Edit Events..., click Clear All then Cancel -> saved events remain untouched.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.within("menu-bar").click("menu", cx);
+            window.click(1usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("edit-events-clear", cx);
+            assert!(window.find("edit-events-empty").visible());
+            window.click("edit-events-cancel", cx);
+            assert!(!window.has_active_dialog(cx));
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.events.len(), 3);
+        });
+
+        // 6. Stop recording -> Connected -> Reset clears events alongside chart samples and timer.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("stop-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("reset-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("roast-chart-events-summary").is_none());
+        })
+        .unwrap();
+
+        view.read_with(cx, |app, _| {
+            assert!(app.events.is_empty());
+        });
     }
 }
