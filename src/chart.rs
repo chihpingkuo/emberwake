@@ -176,6 +176,17 @@ pub(crate) fn find_preset_event(
         })
 }
 
+/// Finds a marked `'Turning Point'` roasting event (case-insensitive, trimmed).
+pub(crate) fn find_turning_point_event(events: &[RoastEvent]) -> Option<&RoastEvent> {
+    events.iter().find(|ev| {
+        ev.name
+            .trim()
+            .eq_ignore_ascii_case(TURNING_POINT_EVENT_NAME)
+            && ev.time_secs.is_finite()
+            && ev.temperature_c.is_finite()
+    })
+}
+
 /// Computes `[Dry, Maillard, Develop]` phase metrics from marked events, falling back to
 /// `current_time_secs` and `current_temp_c` whenever a started phase's ending event does not exist yet.
 pub(crate) fn compute_roast_phases(
@@ -935,6 +946,90 @@ pub(crate) fn bt_ror_segments(samples: &[RoastSample]) -> Vec<Vec<(f64, f64)>> {
     segments
 }
 
+/// Smooths a contiguous `(elapsed_secs, ror_c_per_min)` segment using a 5-point Binomial
+/// (`[1, 4, 6, 4, 1]`) low-pass filter, renormalized at segment boundaries so quantization
+/// jitter is suppressed without phase lag or pre-segment bleed.
+pub(crate) fn smooth_ror_segment(segment: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    const KERNEL_WEIGHTS: [f64; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
+    const RADIUS: isize = 2;
+
+    let len = segment.len();
+    if len <= 1 {
+        return segment.to_vec();
+    }
+
+    (0..len)
+        .map(|ix| {
+            let (secs, _) = segment[ix];
+            let mut weighted_sum = 0.0;
+            let mut weight_total = 0.0;
+
+            for offset in -RADIUS..=RADIUS {
+                let neighbor_ix = ix as isize + offset;
+                if neighbor_ix >= 0 && (neighbor_ix as usize) < len {
+                    let w = KERNEL_WEIGHTS[(offset + RADIUS) as usize];
+                    weighted_sum += w * segment[neighbor_ix as usize].1;
+                    weight_total += w;
+                }
+            }
+
+            let smoothed = if weight_total > 0.0 {
+                let val = weighted_sum / weight_total;
+                if val.abs() < 1e-9 { 0.0 } else { val }
+            } else {
+                segment[ix].1
+            };
+            (secs, smoothed)
+        })
+        .collect()
+}
+
+/// Returns the smoothed Bean Temperature RoR (`°C/min`) segments to draw on the chart:
+/// empty until a `'Turning Point'` event exists, and restricted strictly to samples after
+/// `'Turning Point'` (`elapsed_secs > tp.time_secs`) so pre-TP plunge data never appears
+/// on the chart or bleeds into the smoothing filter.
+pub(crate) fn chart_bt_ror_segments(
+    samples: &[RoastSample],
+    events: &[RoastEvent],
+) -> Vec<Vec<(f64, f64)>> {
+    let Some(tp) = find_turning_point_event(events) else {
+        return Vec::new();
+    };
+    let tp_time_secs = tp.time_secs;
+
+    bt_ror_segments(samples)
+        .into_iter()
+        .filter_map(|segment| {
+            let post_tp: Vec<(f64, f64)> = segment
+                .into_iter()
+                .filter(|&(secs, _)| secs > tp_time_secs)
+                .collect();
+            (!post_tp.is_empty()).then(|| smooth_ror_segment(&post_tp))
+        })
+        .collect()
+}
+
+/// Returns the plotted (post-`'Turning Point'`, smoothed) Bean Temperature RoR (`°C/min`)
+/// at `samples[index]`, or `None` when no RoR curve is drawn at that sample.
+pub(crate) fn chart_bt_ror_at(
+    samples: &[RoastSample],
+    events: &[RoastEvent],
+    index: usize,
+) -> Option<f64> {
+    let sample = samples.get(index)?;
+    if !sample.elapsed_secs.is_finite() {
+        return None;
+    }
+    let tp = find_turning_point_event(events)?;
+    if sample.elapsed_secs <= tp.time_secs {
+        return None;
+    }
+    chart_bt_ror_segments(samples, events)
+        .into_iter()
+        .flatten()
+        .find_map(|(secs, ror)| ((secs - sample.elapsed_secs).abs() < 1e-9).then_some(ror))
+}
+
 #[derive(Clone)]
 struct PlotGeometry {
     plot_left: f32,
@@ -1228,7 +1323,7 @@ impl Plot for RoastProfilePlot {
             }
         }
 
-        for segment in bt_ror_segments(&self.samples) {
+        for segment in chart_bt_ror_segments(&self.samples, &self.events) {
             let projected: Vec<(f32, f32)> = segment
                 .into_iter()
                 .filter_map(|(secs, ror)| {
@@ -1249,7 +1344,7 @@ impl Plot for RoastProfilePlot {
                 .y(|(_, y)| Some(*y))
                 .stroke(ror_color)
                 .stroke_width(LINE_STROKE_WIDTH)
-                .curve(Curve::Linear);
+                .curve(Curve::Natural);
 
             if is_single_point {
                 line = line.dot().dot_size(LINE_STROKE_WIDTH).dot_fill(ror_color);
@@ -1474,7 +1569,7 @@ impl Plot for RoastProfilePlot {
             })
             .collect();
 
-        if let Some(ror) = sample_bt_ror_at(&self.samples, nearest_ix)
+        if let Some(ror) = chart_bt_ror_at(&self.samples, &self.events, nearest_ix)
             && ror >= geom.ror_min
             && ror <= geom.ror_max
             && let Some(y) = geom.ror_scale.tick(&ror)
@@ -1567,7 +1662,7 @@ impl Plot for RoastProfilePlot {
             })
             .collect();
 
-        let bt_ror = sample_bt_ror_at(&self.samples, state.index);
+        let bt_ror = chart_bt_ror_at(&self.samples, &self.events, state.index);
         if let Some(ror) = bt_ror
             && ror >= geom.ror_min
             && ror <= geom.ror_max
@@ -2181,5 +2276,84 @@ mod tests {
             detect_turning_point(&mid_poll_samples, &mid_poll_charge),
             Some((1.0, 148.0))
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn chart_ror_curve_only_plots_after_turning_point_and_smooths_oscillations() {
+        let sample = |elapsed_secs: f64, bt: Option<f64>| RoastSample {
+            elapsed_secs,
+            et: Some(210.0),
+            bt,
+            inlet: Some(260.0),
+        };
+
+        // Pre-TP plunge (0s..=6s: 195 -> 150 -> 105 °C => -900 °C/min), followed by post-TP rise
+        // with 0.1 °C quantization sawtooth (raw RoR = [10, 12, 10, 12, 10] °C/min),
+        // then a BT dropout at 24s, and recovery segment (27s -> 30s -> 33s: raw RoR = [8, 12]).
+        let samples = [
+            sample(-3.0, Some(194.0)),
+            sample(0.0, Some(195.0)),
+            sample(3.0, Some(150.0)),
+            sample(6.0, Some(105.0)),
+            sample(9.0, Some(105.5)),  // raw RoR = +10.0
+            sample(12.0, Some(106.1)), // raw RoR = +12.0
+            sample(15.0, Some(106.6)), // raw RoR = +10.0
+            sample(18.0, Some(107.2)), // raw RoR = +12.0
+            sample(21.0, Some(107.7)), // raw RoR = +10.0
+            sample(24.0, None),        // BT dropout
+            sample(27.0, Some(110.0)), // recovery start
+            sample(30.0, Some(110.4)), // raw RoR = +8.0
+            sample(33.0, Some(111.0)), // raw RoR = +12.0
+        ];
+
+        // 1. Without a 'Turning Point' event, the chart draws NO RoR curve at all.
+        assert!(chart_bt_ror_segments(&samples, &[]).is_empty());
+        let charge_only = [RoastEvent::new("Charge", 0.0, 195.0)];
+        assert!(chart_bt_ror_segments(&samples, &charge_only).is_empty());
+        for ix in 0..samples.len() {
+            assert_eq!(chart_bt_ror_at(&samples, &charge_only, ix), None);
+        }
+
+        // 2. With 'Turning Point' at 00:06 (case-insensitive), all samples <= 00:06 are excluded
+        //    and post-TP segments are smoothed without pre-TP plunge bleed.
+        let events = [
+            RoastEvent::new("Charge", 0.0, 195.0),
+            RoastEvent::new(" turning point ", 6.0, 105.0),
+        ];
+        let plotted = chart_bt_ror_segments(&samples, &events);
+        assert_eq!(plotted.len(), 2);
+
+        // Segment 1 covers strictly > 6.0s: [9.0, 12.0, 15.0, 18.0, 21.0].
+        let seg0_times: Vec<f64> = plotted[0].iter().map(|&(t, _)| t).collect();
+        assert_eq!(seg0_times, vec![9.0, 12.0, 15.0, 18.0, 21.0]);
+        // Interior point at 15.0s completely cancels the [10, 12, 10, 12, 10] sawtooth to exact 11.0 °C/min!
+        assert!((plotted[0][2].1 - 11.0).abs() < 1e-9);
+        for &(_, ror) in &plotted[0] {
+            assert!(
+                ror > 10.5 && ror < 11.5,
+                "expected smoothed RoR near 11.0 °C/min (no pre-TP negative bleed), got {ror}"
+            );
+        }
+
+        // Segment 2 after BT dropout: [30.0, 33.0] smoothed from raw [8.0, 12.0] -> [9.6, 10.4].
+        assert_eq!(plotted[1].len(), 2);
+        assert!((plotted[1][0].0 - 30.0).abs() < 1e-9 && (plotted[1][0].1 - 9.6).abs() < 1e-9);
+        assert!((plotted[1][1].0 - 33.0).abs() < 1e-9 && (plotted[1][1].1 - 10.4).abs() < 1e-9);
+
+        // Tooltip lookup matches plotted post-TP smoothed points and returns None at/before Turning Point.
+        assert_eq!(chart_bt_ror_at(&samples, &events, 2), None); // 3.0s < TP
+        assert_eq!(chart_bt_ror_at(&samples, &events, 3), None); // 6.0s == TP
+        assert!((chart_bt_ror_at(&samples, &events, 6).unwrap() - 11.0).abs() < 1e-9); // 15.0s > TP
+
+        // 3. Linear declining RoR trend is preserved without phase lag at interior points.
+        let linear_decline = [
+            (12.0, 24.0),
+            (15.0, 21.0),
+            (18.0, 18.0),
+            (21.0, 15.0),
+            (24.0, 12.0),
+        ];
+        let smoothed_decline = smooth_ror_segment(&linear_decline);
+        assert!((smoothed_decline[2].1 - 18.0).abs() < 1e-9);
     }
 }

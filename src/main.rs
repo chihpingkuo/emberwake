@@ -2726,7 +2726,7 @@ mod tests {
     };
     use crate::chart::{
         ChartAxisConfig, PhasesConfig, RoastEvent, RoastEventPreset, RoastPhase, RoastSample,
-        bt_ror_segments,
+        bt_ror_segments, chart_bt_ror_segments,
     };
     use crate::kapok::{KapokChannel, KapokSnapshot, POLL_INTERVAL, TemperatureSource};
     use gpui_kit::base::Root;
@@ -5641,15 +5641,17 @@ mod tests {
         cx.run_until_parked();
 
         // 3. Advance through post-charge decline (00:03 -> 145.0 °C, 00:06 -> 98.4 °C) and flat bottom (00:09 -> 98.4 °C):
-        //    Turning Point must NOT fire while BT is still declining or flat.
+        //    Turning Point must NOT fire while BT is still declining or flat, and chart draws NO RoR curve yet.
         cx.executor().advance_clock(POLL_INTERVAL * 3);
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
             assert_eq!(app.events, vec![RoastEvent::new("Charge", 0.0, 192.0)]);
+            assert!(chart_bt_ror_segments(&app.samples, &app.events).is_empty());
         });
 
         // 4. Advance 3s -> 00:12 (BT rises from 98.4 °C to 101.2 °C):
-        //    Auto-generates 'Turning Point' at the trough (00:06, 98.4 °C)!
+        //    Auto-generates 'Turning Point' at the trough (00:06, 98.4 °C) and begins plotting
+        //    the smoothed RoR curve strictly after Turning Point (00:09, 00:12)!
         cx.executor().advance_clock(POLL_INTERVAL);
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
@@ -5659,6 +5661,14 @@ mod tests {
                     RoastEvent::new("Charge", 0.0, 192.0),
                     RoastEvent::new("Turning Point", 6.0, 98.4),
                 ]
+            );
+            let plotted = chart_bt_ror_segments(&app.samples, &app.events);
+            assert_eq!(plotted.len(), 1);
+            assert_eq!(plotted[0].len(), 2);
+            // Only timestamps > 6.0s (9.0s and 12.0s) are drawn, smoothed from raw [0.0, 56.0] -> [22.4, 33.6].
+            assert!((plotted[0][0].0 - 9.0).abs() < 1e-6 && (plotted[0][0].1 - 22.4).abs() < 1e-6);
+            assert!(
+                (plotted[0][1].0 - 12.0).abs() < 1e-6 && (plotted[0][1].1 - 33.6).abs() < 1e-6
             );
         });
         cx.update_window(handle.into(), |_, window, cx| {
