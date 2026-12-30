@@ -94,8 +94,10 @@ struct AxisConfigForm {
     x_max_input: Entity<InputState>,
     y_min_input: Entity<InputState>,
     y_max_input: Entity<InputState>,
+    ror_min_input: Entity<InputState>,
+    ror_max_input: Entity<InputState>,
     error_message: Option<String>,
-    error_inputs: Option<[SharedString; 4]>,
+    error_inputs: Option<[SharedString; 6]>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -126,9 +128,26 @@ impl AxisConfigForm {
                 .default_value(format_temp_value(initial.y_max_c))
                 .step(10.0)
         });
+        let ror_min_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(format_temp_value(initial.ror_min_c_per_min))
+                .step(5.0)
+        });
+        let ror_max_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(format_temp_value(initial.ror_max_c_per_min))
+                .step(5.0)
+        });
 
-        let mut subscriptions = Vec::with_capacity(4);
-        for input in [&x_min_input, &x_max_input, &y_min_input, &y_max_input] {
+        let mut subscriptions = Vec::with_capacity(6);
+        for input in [
+            &x_min_input,
+            &x_max_input,
+            &y_min_input,
+            &y_max_input,
+            &ror_min_input,
+            &ror_max_input,
+        ] {
             subscriptions.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) && this.error_message.take().is_some() {
                     this.error_inputs = None;
@@ -143,24 +162,35 @@ impl AxisConfigForm {
             x_max_input,
             y_min_input,
             y_max_input,
+            ror_min_input,
+            ror_max_input,
             error_message: None,
             error_inputs: None,
             _subscriptions: subscriptions,
         }
     }
 
-    fn current_input_values(&self, cx: &App) -> [SharedString; 4] {
+    fn current_input_values(&self, cx: &App) -> [SharedString; 6] {
         [
             self.x_min_input.read(cx).value(),
             self.x_max_input.read(cx).value(),
             self.y_min_input.read(cx).value(),
             self.y_max_input.read(cx).value(),
+            self.ror_min_input.read(cx).value(),
+            self.ror_max_input.read(cx).value(),
         ]
     }
 
     fn try_apply(&mut self, cx: &mut Context<Self>) -> bool {
         let values = self.current_input_values(cx);
-        match ChartAxisConfig::from_inputs(&values[0], &values[1], &values[2], &values[3]) {
+        match ChartAxisConfig::from_inputs(
+            &values[0],
+            &values[1],
+            &values[2],
+            &values[3],
+            &values[4],
+            &values[5],
+        ) {
             Ok(config) => {
                 self.error_message = None;
                 self.error_inputs = None;
@@ -192,6 +222,20 @@ impl AxisConfigForm {
         });
         self.y_max_input.update(cx, |state, cx| {
             state.set_value(format_temp_value(defaults.y_max_c), window, cx);
+        });
+        self.ror_min_input.update(cx, |state, cx| {
+            state.set_value(
+                format_temp_value(defaults.ror_min_c_per_min),
+                window,
+                cx,
+            );
+        });
+        self.ror_max_input.update(cx, |state, cx| {
+            state.set_value(
+                format_temp_value(defaults.ror_max_c_per_min),
+                window,
+                cx,
+            );
         });
         self.error_message = None;
         self.error_inputs = None;
@@ -246,10 +290,10 @@ impl Render for AxisConfigForm {
             .id("axis-config-panel")
             .test_support()
             .w_full()
-            .gap_4()
+            .gap_3()
             .child(
                 Label::new(
-                    "Set the visible time (minutes) and temperature (°C) bounds of the roast profile chart.",
+                    "Set the visible time (minutes), temperature (°C), and Rate of Rise (°C/min) bounds of the roast profile chart.",
                 )
                 .id("axis-config-description")
                 .text_xs()
@@ -329,6 +373,45 @@ impl Render for AxisConfigForm {
                                 "Y-Axis Max (°C)",
                                 "°C",
                                 &self.y_max_input,
+                                cx,
+                            )),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_3()
+                    .gap_2()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().group_box)
+                    .child(
+                        Label::new("2nd Y-Axis · RoR (°C/min)")
+                            .id("axis-config-ror-heading")
+                            .text_xs()
+                            .font_semibold(),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .child(Self::render_bound_field(
+                                "ror-min-field",
+                                "ror-min-label",
+                                "Minimum",
+                                "RoR Axis Min (°C/min)",
+                                "°C/min",
+                                &self.ror_min_input,
+                                cx,
+                            ))
+                            .child(Self::render_bound_field(
+                                "ror-max-field",
+                                "ror-max-label",
+                                "Maximum",
+                                "RoR Axis Max (°C/min)",
+                                "°C/min",
+                                &self.ror_max_input,
                                 cx,
                             )),
                     ),
@@ -1375,7 +1458,7 @@ impl Emberwake {
 
             dialog
                 .title(AXIS_CONFIG_DIALOG_TITLE)
-                .w(px(440.))
+                .w(px(480.))
                 .on_ok(move |_, _, cx| form_for_ok.update(cx, |f, cx| f.try_apply(cx)))
                 .child(form.clone())
                 .footer(
@@ -3424,7 +3507,8 @@ mod tests {
 
         let (handle, view) = mount_test_window(cx, size(px(1080.), px(720.)), Box::new(scripted));
 
-        // 1. Default X-axis range is -1.0 to 15.0 minutes and Y-axis range is 0 to 380 °C.
+        // 1. Default X-axis range is -1.0 to 15.0 minutes, Y-axis range is 0 to 380 °C,
+        //    and RoR right Y-axis range is 0 to 25 °C/min.
         view.read_with(cx, |app, _| {
             assert_eq!(
                 app.axis_config,
@@ -3433,6 +3517,8 @@ mod tests {
                     x_max_mins: 15.0,
                     y_min_c: 0.0,
                     y_max_c: 380.0,
+                    ror_min_c_per_min: 0.0,
+                    ror_max_c_per_min: 25.0,
                 }
             );
         });
@@ -3443,7 +3529,7 @@ mod tests {
             assert!(window.try_find("axis-config-panel").is_none());
             assert_eq!(
                 window.find("roast-chart-axis-range").value(),
-                Some("X: -1.0 to 15.0 min · Y: 0 to 380 °C")
+                Some("X: -1.0 to 15.0 min · Y: 0 to 380 °C · RoR: 0 to 25 °C/min")
             );
 
             // Top menu bar exposes the "Config" menu button.
@@ -3463,7 +3549,7 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
 
-        // 3. Verify popup config panel is open and pre-filled with -1.0..15.0 min and 0..380 °C.
+        // 3. Verify popup config panel is open and pre-filled with -1.0..15.0 min, 0..380 °C, and 0..25 °C/min.
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.has_active_dialog(cx));
@@ -3487,8 +3573,16 @@ mod tests {
                 window.within("y-max-field").find("input-state").value(),
                 Some("380")
             );
+            assert_eq!(
+                window.within("ror-min-field").find("input-state").value(),
+                Some("0")
+            );
+            assert_eq!(
+                window.within("ror-max-field").find("input-state").value(),
+                Some("25")
+            );
 
-            // 4. Invalid range (X min >= X max) shows an error and keeps dialog open.
+            // 4. Invalid ranges (X min >= X max, or RoR min >= RoR max) show errors and keep dialog open.
             replace_field_text(window, "x-min-field", "20", cx);
             window.click("axis-config-apply", cx);
             assert!(window.has_active_dialog(cx));
@@ -3497,8 +3591,19 @@ mod tests {
                 Some("X-axis minimum must be less than maximum.")
             );
 
-            // 5. Enter valid custom ranges for both X-axis and Y-axis (plus stepper increment).
             replace_field_text(window, "x-min-field", "-2.0", cx);
+            assert!(window.try_find("axis-config-error").is_none());
+
+            replace_field_text(window, "ror-min-field", "30", cx);
+            window.click("axis-config-apply", cx);
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(
+                window.find("axis-config-error").value(),
+                Some("RoR axis minimum must be less than maximum.")
+            );
+
+            // 5. Enter valid custom ranges for X-axis, Y-axis, and RoR axis (plus stepper increments).
+            replace_field_text(window, "ror-min-field", "-5", cx);
             assert!(window.try_find("axis-config-error").is_none());
             replace_field_text(window, "x-max-field", "12.5", cx);
             replace_field_text(window, "y-min-field", "50", cx);
@@ -3507,6 +3612,11 @@ mod tests {
             assert_eq!(
                 window.within("y-max-field").find("input-state").value(),
                 Some("260")
+            );
+            window.within("ror-max-field").click("increment", cx);
+            assert_eq!(
+                window.within("ror-max-field").find("input-state").value(),
+                Some("30")
             );
 
             window.click("axis-config-apply", cx);
@@ -3517,7 +3627,7 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(300));
         cx.run_until_parked();
 
-        // Verify both axis ranges updated on the application state and chart header.
+        // Verify all three axis ranges updated on the application state and chart header.
         view.read_with(cx, |app, _| {
             assert_eq!(
                 app.axis_config,
@@ -3526,6 +3636,8 @@ mod tests {
                     x_max_mins: 12.5,
                     y_min_c: 50.0,
                     y_max_c: 260.0,
+                    ror_min_c_per_min: -5.0,
+                    ror_max_c_per_min: 30.0,
                 }
             );
         });
@@ -3533,7 +3645,7 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(
                 window.find("roast-chart-axis-range").value(),
-                Some("X: -2.0 to 12.5 min · Y: 50 to 260 °C")
+                Some("X: -2.0 to 12.5 min · Y: 50 to 260 °C · RoR: -5 to 30 °C/min")
             );
 
             // 6. Re-open from menu item -> Cancel discards edits; Reset Defaults + Apply restores defaults.
@@ -3553,6 +3665,14 @@ mod tests {
                 window.within("y-max-field").find("input-state").value(),
                 Some("260")
             );
+            assert_eq!(
+                window.within("ror-min-field").find("input-state").value(),
+                Some("-5")
+            );
+            assert_eq!(
+                window.within("ror-max-field").find("input-state").value(),
+                Some("30")
+            );
 
             // Click Reset Defaults, then Cancel -> saved custom config stays intact.
             window.click("axis-config-reset", cx);
@@ -3564,6 +3684,14 @@ mod tests {
                 window.within("x-max-field").find("input-state").value(),
                 Some("15.0")
             );
+            assert_eq!(
+                window.within("ror-min-field").find("input-state").value(),
+                Some("0")
+            );
+            assert_eq!(
+                window.within("ror-max-field").find("input-state").value(),
+                Some("25")
+            );
             window.click("axis-config-cancel", cx);
             assert!(!window.has_active_dialog(cx));
         })
@@ -3574,6 +3702,8 @@ mod tests {
         view.read_with(cx, |app, _| {
             assert_eq!(app.axis_config.x_min_mins, -2.0);
             assert_eq!(app.axis_config.x_max_mins, 12.5);
+            assert_eq!(app.axis_config.ror_min_c_per_min, -5.0);
+            assert_eq!(app.axis_config.ror_max_c_per_min, 30.0);
         });
 
         // Open once more, Reset Defaults, and confirm via Enter key.
@@ -3598,7 +3728,7 @@ mod tests {
             assert!(!window.has_active_dialog(cx));
             assert_eq!(
                 window.find("roast-chart-axis-range").value(),
-                Some("X: -1.0 to 15.0 min · Y: 0 to 380 °C")
+                Some("X: -1.0 to 15.0 min · Y: 0 to 380 °C · RoR: 0 to 25 °C/min")
             );
         })
         .unwrap();
