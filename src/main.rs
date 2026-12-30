@@ -5654,6 +5654,7 @@ mod tests {
         //    the smoothed RoR curve strictly after Turning Point (00:09, 00:12)!
         cx.executor().advance_clock(POLL_INTERVAL);
         cx.run_until_parked();
+        let mut snapshot_at_12s = Vec::new();
         view.read_with(cx, |app, _| {
             assert_eq!(
                 app.events,
@@ -5665,11 +5666,11 @@ mod tests {
             let plotted = chart_bt_ror_segments(&app.samples, &app.events);
             assert_eq!(plotted.len(), 1);
             assert_eq!(plotted[0].len(), 2);
-            // Only timestamps > 6.0s (9.0s and 12.0s) are drawn, smoothed from raw [0.0, 56.0] -> [22.4, 33.6].
-            assert!((plotted[0][0].0 - 9.0).abs() < 1e-6 && (plotted[0][0].1 - 22.4).abs() < 1e-6);
-            assert!(
-                (plotted[0][1].0 - 12.0).abs() < 1e-6 && (plotted[0][1].1 - 33.6).abs() < 1e-6
-            );
+            // Only timestamps > 6.0s (9.0s and 12.0s) are drawn, causally smoothed from post-TP BT(t).
+            assert!((plotted[0][0].0 - 9.0).abs() < 1e-6 && (plotted[0][0].1 - 0.0).abs() < 1e-6);
+            assert!((plotted[0][1].0 - 12.0).abs() < 1e-6);
+            assert!(plotted[0][1].1 > 5.0 && plotted[0][1].1 < 8.0);
+            snapshot_at_12s = plotted[0].clone();
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -5682,7 +5683,8 @@ mod tests {
         })
         .unwrap();
 
-        // 5. Subsequent minor dip-and-rise later in the roast does NOT overwrite or duplicate Turning Point.
+        // 5. Subsequent minor dip-and-rise later in the roast does NOT overwrite or duplicate Turning Point,
+        //    AND previously plotted RoR points do NOT jump retroactively as new samples arrive.
         cx.executor().advance_clock(POLL_INTERVAL * 2);
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
@@ -5693,6 +5695,10 @@ mod tests {
                     RoastEvent::new("Turning Point", 6.0, 98.4),
                 ]
             );
+            let plotted = chart_bt_ror_segments(&app.samples, &app.events);
+            assert_eq!(plotted.len(), 1);
+            assert_eq!(plotted[0].len(), 4);
+            assert_eq!(&plotted[0][..2], &snapshot_at_12s[..]);
         });
     }
 }

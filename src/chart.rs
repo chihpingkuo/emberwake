@@ -927,6 +927,7 @@ pub(crate) fn channel_segments(
 
 /// Splits Bean Temperature Rate of Rise (`°C/min`) points into contiguous `(elapsed_secs, ror)`
 /// segments so BT sensor dropouts leave an honest gap instead of interpolating across missing data.
+#[cfg(test)]
 pub(crate) fn bt_ror_segments(samples: &[RoastSample]) -> Vec<Vec<(f64, f64)>> {
     let mut segments: Vec<Vec<(f64, f64)>> = Vec::new();
     let mut current: Vec<(f64, f64)> = Vec::new();
@@ -946,48 +947,105 @@ pub(crate) fn bt_ror_segments(samples: &[RoastSample]) -> Vec<Vec<(f64, f64)>> {
     segments
 }
 
-/// Smooths a contiguous `(elapsed_secs, ror_c_per_min)` segment using a 5-point Binomial
-/// (`[1, 4, 6, 4, 1]`) low-pass filter, renormalized at segment boundaries so quantization
-/// jitter is suppressed without phase lag or pre-segment bleed.
-pub(crate) fn smooth_ror_segment(segment: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    const KERNEL_WEIGHTS: [f64; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
-    const RADIUS: isize = 2;
+/// Computes a causally smoothed `(elapsed_secs, ror_c_per_min)` curve segment from contiguous
+/// post-`Turning Point` Bean Temperature readings `(elapsed_secs, bt_c)`:
+/// 1. Causal half-Gaussian weighted least-squares (WLS) linear regression of `BT(t)` over past
+///    post-TP samples only (`0 <= t_i - t_j <= 54s`, `sigma = 18s`), avoiding noisy 3-second
+///    2-point differentiation and fading older samples smoothly out of the back of the window.
+/// 2. Causal time-aware Exponential Moving Average (`tau = 12s`) over the WLS slopes.
+///
+/// Because every output point at `t_i` depends strictly on samples at `t_j <= t_i`, previously
+/// plotted points never jump or shift retroactively when new live samples arrive, and fresh
+/// probe fluctuations at the latest sample are heavily damped.
+fn causal_smooth_post_tp_bt_segment(
+    post_tp_bt: &[(f64, f64)],
+    tp_time_secs: f64,
+) -> Vec<(f64, f64)> {
+    const ROR_CAUSAL_OLS_SIGMA_SECS: f64 = 18.0;
+    const ROR_CAUSAL_OLS_WINDOW_SECS: f64 = 54.0;
+    const ROR_CAUSAL_EMA_TAU_SECS: f64 = 12.0;
 
-    let len = segment.len();
-    if len <= 1 {
-        return segment.to_vec();
+    if post_tp_bt.len() < 2 {
+        return Vec::new();
     }
 
-    (0..len)
-        .map(|ix| {
-            let (secs, _) = segment[ix];
-            let mut weighted_sum = 0.0;
-            let mut weight_total = 0.0;
+    let inv_two_sigma_sq = 0.5 / (ROR_CAUSAL_OLS_SIGMA_SECS * ROR_CAUSAL_OLS_SIGMA_SECS);
+    let mut plotted = Vec::with_capacity(post_tp_bt.len().saturating_sub(1));
+    let mut ema_state: Option<(f64, f64)> = None;
 
-            for offset in -RADIUS..=RADIUS {
-                let neighbor_ix = ix as isize + offset;
-                if neighbor_ix >= 0 && (neighbor_ix as usize) < len {
-                    let w = KERNEL_WEIGHTS[(offset + RADIUS) as usize];
-                    weighted_sum += w * segment[neighbor_ix as usize].1;
-                    weight_total += w;
-                }
+    for ix in 1..post_tp_bt.len() {
+        let (target_secs, _) = post_tp_bt[ix];
+        if target_secs <= tp_time_secs {
+            continue;
+        }
+
+        let mut s0 = 0.0;
+        let mut s1 = 0.0;
+        let mut s2 = 0.0;
+        let mut y0 = 0.0;
+        let mut y1 = 0.0;
+
+        for j in (0..=ix).rev() {
+            let (past_secs, past_bt) = post_tp_bt[j];
+            let age_secs = target_secs - past_secs;
+            if !age_secs.is_finite() || age_secs < 0.0 {
+                continue;
             }
+            if age_secs > ROR_CAUSAL_OLS_WINDOW_SECS {
+                break;
+            }
+            let dt = -age_secs;
+            let w = (-age_secs * age_secs * inv_two_sigma_sq).exp();
+            s0 += w;
+            s1 += w * dt;
+            s2 += w * dt * dt;
+            y0 += w * past_bt;
+            y1 += w * dt * past_bt;
+        }
 
-            let smoothed = if weight_total > 0.0 {
-                let val = weighted_sum / weight_total;
-                if val.abs() < 1e-9 { 0.0 } else { val }
-            } else {
-                segment[ix].1
-            };
-            (secs, smoothed)
-        })
-        .collect()
+        if s0 <= 0.0 {
+            continue;
+        }
+        let mean_dt = s1 / s0;
+        let mean_bt = y0 / s0;
+        let var_dt = s2 - s1 * mean_dt;
+        if !var_dt.is_finite() || var_dt <= 1e-12 {
+            continue;
+        }
+        let cov_dt_bt = y1 - mean_bt * s1;
+        let ols_ror = (cov_dt_bt / var_dt) * SECS_PER_MIN;
+        if !ols_ror.is_finite() {
+            continue;
+        }
+
+        let smoothed = match ema_state {
+            None => {
+                ema_state = Some((target_secs, ols_ror));
+                ols_ror
+            }
+            Some((prev_secs, prev_ema)) => {
+                let step_secs = (target_secs - prev_secs).max(0.0);
+                let alpha = if step_secs > 0.0 {
+                    (1.0 - (-step_secs / ROR_CAUSAL_EMA_TAU_SECS).exp()).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let next_ema = prev_ema + alpha * (ols_ror - prev_ema);
+                ema_state = Some((target_secs, next_ema));
+                next_ema
+            }
+        };
+
+        let normalized = if smoothed.abs() < 1e-9 { 0.0 } else { smoothed };
+        plotted.push((target_secs, normalized));
+    }
+
+    plotted
 }
 
-/// Returns the smoothed Bean Temperature RoR (`°C/min`) segments to draw on the chart:
+/// Returns the causally smoothed Bean Temperature RoR (`°C/min`) segments to draw on the chart:
 /// empty until a `'Turning Point'` event exists, and restricted strictly to samples after
-/// `'Turning Point'` (`elapsed_secs > tp.time_secs`) so pre-TP plunge data never appears
-/// on the chart or bleeds into the smoothing filter.
+/// `'Turning Point'` (`elapsed_secs > tp.time_secs`) using only post-TP Bean Temperature history.
 pub(crate) fn chart_bt_ror_segments(
     samples: &[RoastSample],
     events: &[RoastEvent],
@@ -996,15 +1054,37 @@ pub(crate) fn chart_bt_ror_segments(
         return Vec::new();
     };
     let tp_time_secs = tp.time_secs;
+    let tp_temp_c = tp.temperature_c;
 
-    bt_ror_segments(samples)
+    channel_segments(samples, KapokChannel::Bt)
         .into_iter()
-        .filter_map(|segment| {
-            let post_tp: Vec<(f64, f64)> = segment
-                .into_iter()
-                .filter(|&(secs, _)| secs > tp_time_secs)
-                .collect();
-            (!post_tp.is_empty()).then(|| smooth_ror_segment(&post_tp))
+        .filter_map(|bt_seg| {
+            let started_at_or_before_tp = bt_seg
+                .first()
+                .is_some_and(|&(secs, _)| secs <= tp_time_secs + 1e-9);
+
+            let mut post_tp_bt: Vec<(f64, f64)> = Vec::new();
+            for (secs, bt) in bt_seg {
+                if secs < tp_time_secs - 1e-9 {
+                    continue;
+                }
+                if post_tp_bt
+                    .last()
+                    .is_none_or(|&(prev_secs, _)| secs > prev_secs)
+                {
+                    post_tp_bt.push((secs, bt));
+                }
+            }
+
+            if started_at_or_before_tp
+                && let Some(&(first_secs, _)) = post_tp_bt.first()
+                && first_secs > tp_time_secs + 1e-9
+            {
+                post_tp_bt.insert(0, (tp_time_secs, tp_temp_c));
+            }
+
+            let smoothed = causal_smooth_post_tp_bt_segment(&post_tp_bt, tp_time_secs);
+            (!smoothed.is_empty()).then_some(smoothed)
         })
         .collect()
 }
@@ -2326,34 +2406,81 @@ mod tests {
         // Segment 1 covers strictly > 6.0s: [9.0, 12.0, 15.0, 18.0, 21.0].
         let seg0_times: Vec<f64> = plotted[0].iter().map(|&(t, _)| t).collect();
         assert_eq!(seg0_times, vec![9.0, 12.0, 15.0, 18.0, 21.0]);
-        // Interior point at 15.0s completely cancels the [10, 12, 10, 12, 10] sawtooth to exact 11.0 °C/min!
-        assert!((plotted[0][2].1 - 11.0).abs() < 1e-9);
         for &(_, ror) in &plotted[0] {
             assert!(
-                ror > 10.5 && ror < 11.5,
-                "expected smoothed RoR near 11.0 °C/min (no pre-TP negative bleed), got {ror}"
+                ror >= 10.0 - 1e-9 && ror <= 11.1,
+                "expected causal smoothed RoR in 10.0..=11.1 °C/min (no pre-TP negative bleed), got {ror}"
+            );
+        }
+        // Verify sawtooth reversals [10, 12, 10, 12, 10] are eliminated into a smooth monotonic trajectory.
+        for pair in plotted[0].windows(2) {
+            assert!(
+                pair[1].1 >= pair[0].1,
+                "expected non-oscillating monotonic convergence toward 11.0 °C/min, got {:?}",
+                plotted[0]
             );
         }
 
-        // Segment 2 after BT dropout: [30.0, 33.0] smoothed from raw [8.0, 12.0] -> [9.6, 10.4].
+        // Segment 2 after BT dropout: [30.0, 33.0] smoothed causally from raw [8.0, 12.0].
         assert_eq!(plotted[1].len(), 2);
-        assert!((plotted[1][0].0 - 30.0).abs() < 1e-9 && (plotted[1][0].1 - 9.6).abs() < 1e-9);
-        assert!((plotted[1][1].0 - 33.0).abs() < 1e-9 && (plotted[1][1].1 - 10.4).abs() < 1e-9);
+        assert!((plotted[1][0].0 - 30.0).abs() < 1e-9 && (plotted[1][0].1 - 8.0).abs() < 1e-9);
+        assert!((plotted[1][1].0 - 33.0).abs() < 1e-9);
+        assert!(plotted[1][1].1 > 8.2 && plotted[1][1].1 < 9.0);
 
         // Tooltip lookup matches plotted post-TP smoothed points and returns None at/before Turning Point.
         assert_eq!(chart_bt_ror_at(&samples, &events, 2), None); // 3.0s < TP
         assert_eq!(chart_bt_ror_at(&samples, &events, 3), None); // 6.0s == TP
-        assert!((chart_bt_ror_at(&samples, &events, 6).unwrap() - 11.0).abs() < 1e-9); // 15.0s > TP
+        assert!(
+            (chart_bt_ror_at(&samples, &events, 6).unwrap() - plotted[0][2].1).abs() < 1e-9
+        ); // 15.0s > TP
 
-        // 3. Linear declining RoR trend is preserved without phase lag at interior points.
-        let linear_decline = [
-            (12.0, 24.0),
-            (15.0, 21.0),
-            (18.0, 18.0),
-            (21.0, 15.0),
-            (24.0, 12.0),
-        ];
-        let smoothed_decline = smooth_ror_segment(&linear_decline);
-        assert!((smoothed_decline[2].1 - 18.0).abs() < 1e-9);
+        // 3. Constant-RoR ramp (15.0 °C/min) has zero startup error across all post-TP points.
+        let steady_events = [RoastEvent::new("Turning Point", 6.0, 100.0)];
+        let steady_samples: Vec<RoastSample> = (0..10)
+            .map(|k| {
+                let secs = 6.0 + (k as f64) * 3.0;
+                sample(secs, Some(100.0 + (15.0 / 60.0) * (secs - 6.0)))
+            })
+            .collect();
+        let steady_plotted = chart_bt_ror_segments(&steady_samples, &steady_events);
+        assert_eq!(steady_plotted.len(), 1);
+        for &(_, ror) in &steady_plotted[0] {
+            assert!((ror - 15.0).abs() < 1e-9);
+        }
+
+        // 4. Causal non-jumping guarantee + strong live-tip damping on noisy live BT stream:
+        //    Appending new noisy samples NEVER alters any previously plotted RoR point, and
+        //    suppresses ±0.4 °C probe glitches (which cause ±16 °C/min raw 3s jumps) by >25x.
+        let bt_glitches = [0.0, 0.4, -0.4, 0.35, -0.35, 0.4, -0.3, 0.3];
+        let mut live_stream = vec![sample(6.0, Some(105.0))];
+        for k in 1..=28 {
+            let secs = 6.0 + (k as f64) * 3.0;
+            let dt_mins = (secs - 6.0) / 60.0;
+            // Smooth declining RoR from 20 -> 10 °C/min + noisy ±0.4 °C thermocouple spikes.
+            let smooth_bt = 105.0 + 20.0 * dt_mins - 2.0 * dt_mins * dt_mins;
+            let noisy_bt = smooth_bt + bt_glitches[k % bt_glitches.len()];
+            live_stream.push(sample(secs, Some(noisy_bt)));
+        }
+
+        let mut prev_curve: Vec<(f64, f64)> = Vec::new();
+        for end in 2..=live_stream.len() {
+            let cur = &chart_bt_ror_segments(&live_stream[..end], &steady_events)[0];
+            // Every previously plotted point stays bit-for-bit identical (zero retroactive jumping!).
+            assert_eq!(&cur[..prev_curve.len()], &prev_curve[..]);
+            prev_curve = cur.clone();
+        }
+
+        let raw_post_tp = &bt_ror_segments(&live_stream)[0];
+        let roughness = |pts: &[(f64, f64)]| -> f64 {
+            pts.windows(3)
+                .map(|w| (w[2].1 - 2.0 * w[1].1 + w[0].1).abs())
+                .sum()
+        };
+        let raw_roughness = roughness(raw_post_tp);
+        let smooth_roughness = roughness(&prev_curve);
+        assert!(
+            smooth_roughness * 25.0 < raw_roughness,
+            "expected >25x roughness reduction on live noisy BT stream, got raw={raw_roughness:.3}, smooth={smooth_roughness:.3}"
+        );
     }
 }
