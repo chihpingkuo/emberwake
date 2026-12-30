@@ -1982,7 +1982,9 @@ impl Emberwake {
                 h_flex()
                     .w_full()
                     .gap_2p5()
-                    .children(KapokChannel::ALL.map(|ch| self.render_channel_card(ch, cx))),
+                    .children(
+                        KapokChannel::DISPLAY_ORDER.map(|ch| self.render_channel_card(ch, cx)),
+                    ),
             )
     }
 
@@ -3528,6 +3530,31 @@ mod tests {
                     ch_value.bounds()
                 );
             }
+
+            // Bean (BT, ID 2) card displays strictly to the left of Exhaust (ET, ID 1) card,
+            // followed by Inlet (ID 3) card on the right.
+            let bt_card = window.find(("channel-card", 2usize));
+            let et_card = window.find(("channel-card", 1usize));
+            let inlet_card = window.find(("channel-card", 3usize));
+            assert_eq!(window.find(("channel-name", 2usize)).value(), Some("BT"));
+            assert_eq!(window.find(("channel-sub", 2usize)).value(), Some("Bean"));
+            assert_eq!(window.find(("channel-name", 1usize)).value(), Some("ET"));
+            assert_eq!(
+                window.find(("channel-sub", 1usize)).value(),
+                Some("Exhaust")
+            );
+            assert!(
+                bt_card.bounds().right() <= et_card.bounds().left(),
+                "expected Bean/BT card ({:?}) to the left of Exhaust/ET card ({:?})",
+                bt_card.bounds(),
+                et_card.bounds()
+            );
+            assert!(
+                et_card.bounds().right() <= inlet_card.bounds().left(),
+                "expected Exhaust/ET card ({:?}) to the left of Inlet card ({:?})",
+                et_card.bounds(),
+                inlet_card.bounds()
+            );
         })
         .unwrap();
 
