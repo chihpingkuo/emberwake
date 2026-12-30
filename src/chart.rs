@@ -18,8 +18,8 @@ pub(crate) const DEFAULT_X_MIN_MINS: f64 = -1.0;
 pub(crate) const DEFAULT_X_MAX_MINS: f64 = 15.0;
 pub(crate) const DEFAULT_Y_MIN_C: f64 = 0.0;
 pub(crate) const DEFAULT_Y_MAX_C: f64 = 380.0;
-pub(crate) const DEFAULT_ROR_MIN_C_PER_MIN: f64 = -20.0;
-pub(crate) const DEFAULT_ROR_MAX_C_PER_MIN: f64 = 50.0;
+pub(crate) const DEFAULT_ROR_MIN_C_PER_MIN: f64 = 0.0;
+pub(crate) const DEFAULT_ROR_MAX_C_PER_MIN: f64 = 25.0;
 
 /// Default target Bean Temperature (°C) for automatic `Dry End` detection.
 pub(crate) const DEFAULT_DRY_END_TARGET_C: f64 = 150.0;
@@ -37,6 +37,7 @@ pub(crate) const TURNING_POINT_EVENT_NAME: &str = "Turning Point";
 const SECS_PER_MIN: f64 = 60.0;
 const MIN_X_SPAN_SECS: f64 = 1.0;
 const MIN_Y_SPAN_C: f64 = 0.1;
+const MIN_ROR_SPAN_C_PER_MIN: f64 = 0.1;
 
 const MIN_Y_AXIS_GUTTER: f32 = 36.0;
 const MIN_ROR_AXIS_GUTTER: f32 = 32.0;
@@ -48,11 +49,6 @@ const EVENT_DOT_SIZE: f32 = 8.0;
 /// Returns the accent color used for the Bean Temperature Rate of Rise (RoR) curve, axis, and readout.
 pub(crate) fn ror_accent(cx: &App) -> Hsla {
     cx.theme().magenta
-}
-
-/// Returns the secondary right Y-axis domain (`°C/min`) used for the Bean Temperature RoR curve.
-pub(crate) const fn ror_y_domain() -> (f64, f64) {
-    (DEFAULT_ROR_MIN_C_PER_MIN, DEFAULT_ROR_MAX_C_PER_MIN)
 }
 
 /// Returns the accent color used for roast milestone event markers and labels on the chart.
@@ -435,13 +431,16 @@ pub(crate) fn detect_turning_point(
     None
 }
 
-/// User-configurable X-axis (roast time in minutes) and Y-axis (temperature in °C) ranges.
+/// User-configurable X-axis (roast time in minutes), left Y-axis (temperature in °C),
+/// and right Y-axis (Rate of Rise in °C/min) ranges.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ChartAxisConfig {
     pub x_min_mins: f64,
     pub x_max_mins: f64,
     pub y_min_c: f64,
     pub y_max_c: f64,
+    pub ror_min_c_per_min: f64,
+    pub ror_max_c_per_min: f64,
 }
 
 impl Default for ChartAxisConfig {
@@ -451,6 +450,8 @@ impl Default for ChartAxisConfig {
             x_max_mins: DEFAULT_X_MAX_MINS,
             y_min_c: DEFAULT_Y_MIN_C,
             y_max_c: DEFAULT_Y_MAX_C,
+            ror_min_c_per_min: DEFAULT_ROR_MIN_C_PER_MIN,
+            ror_max_c_per_min: DEFAULT_ROR_MAX_C_PER_MIN,
         }
     }
 }
@@ -461,6 +462,8 @@ impl ChartAxisConfig {
         x_max_str: &str,
         y_min_str: &str,
         y_max_str: &str,
+        ror_min_str: &str,
+        ror_max_str: &str,
     ) -> Result<Self, String> {
         let parse_finite = |raw: &str, label: &str| -> Result<f64, String> {
             raw.trim()
@@ -475,6 +478,8 @@ impl ChartAxisConfig {
             x_max_mins: parse_finite(x_max_str, "X-axis maximum (minutes)")?,
             y_min_c: parse_finite(y_min_str, "Y-axis minimum (°C)")?,
             y_max_c: parse_finite(y_max_str, "Y-axis maximum (°C)")?,
+            ror_min_c_per_min: parse_finite(ror_min_str, "RoR axis minimum (°C/min)")?,
+            ror_max_c_per_min: parse_finite(ror_max_str, "RoR axis maximum (°C/min)")?,
         };
         candidate.validate()
     }
@@ -506,6 +511,16 @@ impl ChartAxisConfig {
             return Err("Y-axis span must be at least 0.1 °C.".to_string());
         }
 
+        if !self.ror_min_c_per_min.is_finite() || !self.ror_max_c_per_min.is_finite() {
+            return Err("RoR axis range must be finite.".to_string());
+        }
+        if self.ror_max_c_per_min <= self.ror_min_c_per_min {
+            return Err("RoR axis minimum must be less than maximum.".to_string());
+        }
+        if (self.ror_max_c_per_min - self.ror_min_c_per_min) < MIN_ROR_SPAN_C_PER_MIN {
+            return Err("RoR axis span must be at least 0.1 °C/min.".to_string());
+        }
+
         Ok(self)
     }
 
@@ -531,13 +546,23 @@ impl ChartAxisConfig {
         }
     }
 
+    pub(crate) fn ror_domain_c_per_min(self) -> (f64, f64) {
+        if self.validate().is_ok() {
+            (self.ror_min_c_per_min, self.ror_max_c_per_min)
+        } else {
+            (DEFAULT_ROR_MIN_C_PER_MIN, DEFAULT_ROR_MAX_C_PER_MIN)
+        }
+    }
+
     pub(crate) fn summary_text(self) -> String {
         format!(
-            "X: {} to {} min · Y: {} to {} °C",
+            "X: {} to {} min · Y: {} to {} °C · RoR: {} to {} °C/min",
             format_minutes_value(self.x_min_mins),
             format_minutes_value(self.x_max_mins),
             format_temp_value(self.y_min_c),
             format_temp_value(self.y_max_c),
+            format_temp_value(self.ror_min_c_per_min),
+            format_temp_value(self.ror_max_c_per_min),
         )
     }
 }
@@ -893,7 +918,7 @@ pub(crate) fn temp_axis_ticks(y_min: f64, y_max: f64) -> Vec<f64> {
 /// Clean round secondary right Y-axis RoR tick values (`°C/min`) from `ror_min` to `ror_max`.
 pub(crate) fn ror_axis_ticks(ror_min: f64, ror_max: f64) -> Vec<f64> {
     if !ror_min.is_finite() || !ror_max.is_finite() || ror_max <= ror_min {
-        return vec![-20.0, -10.0, 0.0, 10.0, 20.0, 30.0, 40.0, 50.0];
+        return vec![0.0, 5.0, 10.0, 15.0, 20.0, 25.0];
     }
     temp_axis_ticks(ror_min, ror_max)
 }
@@ -1149,7 +1174,7 @@ impl PlotGeometry {
 
         let (x_min, x_max) = axis_config.x_domain_secs();
         let (y_min, y_max) = axis_config.y_domain_c();
-        let (ror_min, ror_max) = ror_y_domain();
+        let (ror_min, ror_max) = axis_config.ror_domain_c_per_min();
 
         let x_scale = ScaleLinear::new([x_min, x_max], [plot_left, plot_right]);
         let y_scale = ScaleLinear::new([y_min, y_max], [plot_bottom, plot_top]);
@@ -1240,7 +1265,7 @@ impl Plot for RoastProfilePlot {
             .map(format_temp_tick)
             .map(|label| measure_text_width(&label, px(TEXT_SIZE), window) + TEXT_GAP * 4.0)
             .fold(MIN_Y_AXIS_GUTTER, f32::max);
-        let (ror_min, ror_max) = ror_y_domain();
+        let (ror_min, ror_max) = self.axis_config.ror_domain_c_per_min();
         self.ror_label_gutter = ror_axis_ticks(ror_min, ror_max)
             .into_iter()
             .map(format_ror_tick)
@@ -1846,26 +1871,34 @@ mod tests {
         assert_eq!(default_cfg.x_max_mins, 15.0);
         assert_eq!(default_cfg.y_min_c, DEFAULT_Y_MIN_C);
         assert_eq!(default_cfg.y_max_c, DEFAULT_Y_MAX_C);
+        assert_eq!(default_cfg.ror_min_c_per_min, 0.0);
+        assert_eq!(default_cfg.ror_max_c_per_min, 25.0);
         assert_eq!(default_cfg.x_domain_secs(), (-60.0, 900.0));
         assert_eq!(default_cfg.y_domain_c(), (DEFAULT_Y_MIN_C, DEFAULT_Y_MAX_C));
+        assert_eq!(default_cfg.ror_domain_c_per_min(), (0.0, 25.0));
         assert_eq!(
             default_cfg.summary_text(),
-            "X: -1.0 to 15.0 min · Y: 0 to 380 °C"
+            "X: -1.0 to 15.0 min · Y: 0 to 380 °C · RoR: 0 to 25 °C/min"
         );
 
         assert_eq!(
-            ChartAxisConfig::from_inputs(" -2.5 ", " 12 ", " 50 ", " 250 "),
+            ChartAxisConfig::from_inputs(" -2.5 ", " 12 ", " 50 ", " 250 ", " -5 ", " 30 "),
             Ok(ChartAxisConfig {
                 x_min_mins: -2.5,
                 x_max_mins: 12.0,
                 y_min_c: 50.0,
                 y_max_c: 250.0,
+                ror_min_c_per_min: -5.0,
+                ror_max_c_per_min: 30.0,
             })
         );
-        assert!(ChartAxisConfig::from_inputs("15", "-1", "0", "300").is_err());
-        assert!(ChartAxisConfig::from_inputs("5", "5", "0", "300").is_err());
-        assert!(ChartAxisConfig::from_inputs("-1", "15", "200", "100").is_err());
-        assert!(ChartAxisConfig::from_inputs("abc", "15", "0", "300").is_err());
+        assert!(ChartAxisConfig::from_inputs("15", "-1", "0", "300", "0", "25").is_err());
+        assert!(ChartAxisConfig::from_inputs("5", "5", "0", "300", "0", "25").is_err());
+        assert!(ChartAxisConfig::from_inputs("-1", "15", "200", "100", "0", "25").is_err());
+        assert!(ChartAxisConfig::from_inputs("-1", "15", "0", "380", "25", "0").is_err());
+        assert!(ChartAxisConfig::from_inputs("-1", "15", "0", "380", "10", "10").is_err());
+        assert!(ChartAxisConfig::from_inputs("abc", "15", "0", "300", "0", "25").is_err());
+        assert!(ChartAxisConfig::from_inputs("-1", "15", "0", "380", "0", "abc").is_err());
     }
 
     #[::core::prelude::v1::test]
@@ -1972,7 +2005,7 @@ mod tests {
         );
         assert!((ror_max - default_geom.plot_top).abs() < 1e-3);
 
-        // Custom config: X = 0.0..=10.0 min (0..=600s), Y = 100..=200 °C.
+        // Custom config: X = 0.0..=10.0 min (0..=600s), Y = 100..=200 °C, RoR = -10..=30 °C/min.
         let custom_geom = PlotGeometry::compute(
             bounds,
             36.0,
@@ -1982,6 +2015,8 @@ mod tests {
                 x_max_mins: 10.0,
                 y_min_c: 100.0,
                 y_max_c: 200.0,
+                ror_min_c_per_min: -10.0,
+                ror_max_c_per_min: 30.0,
             },
         )
         .expect("valid custom geom");
@@ -1990,6 +2025,10 @@ mod tests {
             .abs()
             < 1e-3);
         assert!((custom_geom.y_scale.tick(&150.0).unwrap()
+            - (custom_geom.plot_top + custom_geom.plot_height() * 0.5))
+            .abs()
+            < 1e-3);
+        assert!((custom_geom.ror_scale.tick(&10.0).unwrap()
             - (custom_geom.plot_top + custom_geom.plot_height() * 0.5))
             .abs()
             < 1e-3);
@@ -2190,10 +2229,10 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn computes_and_formats_bt_only_ror_and_splits_segments_across_bt_dropouts() {
-        assert_eq!(ror_y_domain(), (-20.0, 50.0));
+        assert_eq!(ChartAxisConfig::default().ror_domain_c_per_min(), (0.0, 25.0));
         assert_eq!(
-            ror_axis_ticks(-20.0, 50.0),
-            vec![-20.0, -10.0, 0.0, 10.0, 20.0, 30.0, 40.0, 50.0]
+            ror_axis_ticks(0.0, 25.0),
+            vec![0.0, 5.0, 10.0, 15.0, 20.0, 25.0]
         );
         assert_eq!(format_ror_tick(-20.0).as_ref(), "-20");
         assert_eq!(format_ror_tick(0.0).as_ref(), "0");
