@@ -24,10 +24,10 @@ use gpui_kit::*;
 use crate::chart::{
     ChartAxisConfig, MAX_SUDDEN_DROP_WINDOW_SECS, PhasesConfig, RoastEvent, RoastEventPreset,
     RoastPhase, RoastPhaseMetrics, RoastProfilePlot, RoastSample, SUDDEN_BT_DROP_THRESHOLD_C,
-    compute_bt_ror_c_per_min, compute_roast_phases, event_accent, find_preset_event,
-    format_event_temp_value, format_minutes_value, format_phase_percentage, format_phase_temp_diff,
-    format_phase_time, format_roast_time, format_ror, format_temp_value, latest_bt_ror,
-    parse_roast_time_input, phase_accent, ror_accent,
+    TURNING_POINT_EVENT_NAME, compute_bt_ror_c_per_min, compute_roast_phases, detect_turning_point,
+    event_accent, find_preset_event, format_event_temp_value, format_minutes_value,
+    format_phase_percentage, format_phase_temp_diff, format_phase_time, format_roast_time,
+    format_ror, format_temp_value, latest_bt_ror, parse_roast_time_input, phase_accent, ror_accent,
 };
 use crate::kapok::{
     BAUD_RATE, DEFAULT_PORT_NAME, KapokChannel, KapokSerialReader, KapokSnapshot, POLL_INTERVAL,
@@ -1738,12 +1738,14 @@ impl Emberwake {
         }
     }
 
-    /// Evaluates configured automatic `Charge`, `Dry End`, and `Drop` event detectors
+    /// Evaluates automatic `Charge`, `Turning Point`, `Dry End`, and `Drop` event detectors
     /// whenever a new `RoastSample` with a valid Bean Temperature (`bt`) is recorded.
     fn detect_auto_events(&mut self) {
+        let needs_turning_point = !self.has_event_named(TURNING_POINT_EVENT_NAME);
         if !self.phases_config.auto_charge
             && !self.phases_config.auto_dry_end
             && !self.phases_config.auto_drop
+            && !needs_turning_point
         {
             return;
         }
@@ -1799,7 +1801,33 @@ impl Emberwake {
             curr_time_secs = self.samples[curr_idx].elapsed_secs;
         }
 
-        // 2. Automatic 'Dry End' detection when rising Bean Temperature reaches target (°C).
+        // 2. Automatic 'Turning Point' detection after 'Charge' when declining Bean Temperature
+        //    stops declining and starts rising.
+        if !self.has_event_named(TURNING_POINT_EVENT_NAME)
+            && !self.has_event_named(RoastEventPreset::DryEnd.label())
+            && !self.has_event_named(RoastEventPreset::FirstCrack.label())
+            && !self.has_event_named(RoastEventPreset::Drop.label())
+            && let Some(charge_ev) = find_preset_event(&self.events, RoastEventPreset::Charge)
+            && curr_time_secs > charge_ev.time_secs
+            && let Some((tp_time_secs, tp_temp_c)) =
+                detect_turning_point(&self.samples[..=curr_idx], charge_ev)
+        {
+            self.events.push(RoastEvent::new(
+                TURNING_POINT_EVENT_NAME,
+                tp_time_secs,
+                tp_temp_c,
+            ));
+            self.events
+                .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+            println!(
+                "Roast event auto-detected: {} @ {} ({:.1} °C)",
+                TURNING_POINT_EVENT_NAME,
+                format_roast_time(tp_time_secs),
+                tp_temp_c
+            );
+        }
+
+        // 3. Automatic 'Dry End' detection when rising Bean Temperature reaches target (°C).
         if self.phases_config.auto_dry_end
             && !self.has_event_named(RoastEventPreset::DryEnd.label())
         {
@@ -1826,7 +1854,7 @@ impl Emberwake {
             }
         }
 
-        // 3. Automatic 'Drop' detection when Bean Temperature drops suddenly (only after '1st Crack').
+        // 4. Automatic 'Drop' detection when Bean Temperature drops suddenly (only after '1st Crack').
         if self.phases_config.auto_drop
             && !self.has_event_named(RoastEventPreset::Drop.label())
             && is_sudden_bt_drop
@@ -5118,11 +5146,18 @@ mod tests {
         .unwrap();
 
         // 6. Advance through sample #5 (140 °C), #6 (105 °C), and #7 (151.0 °C < 155.0 °C):
-        //    Dry End still NOT generated at 151.0 °C because custom target is 155 °C.
+        //    - Rising from 105.0 -> 151.0 °C auto-generates 'Turning Point' at (00:09, 105.0 °C)!
+        //    - Dry End still NOT generated at 151.0 °C because custom target is 155 °C.
         cx.executor().advance_clock(POLL_INTERVAL * 3);
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
-            assert_eq!(app.events, vec![RoastEvent::new("Charge", 0.0, 195.0)]);
+            assert_eq!(
+                app.events,
+                vec![
+                    RoastEvent::new("Charge", 0.0, 195.0),
+                    RoastEvent::new("Turning Point", 9.0, 105.0),
+                ]
+            );
         });
 
         // 7. Advance 3s -> sample #8 (rebased 00:15, BT = 156.2 °C >= 155.0 °C):
@@ -5134,6 +5169,7 @@ mod tests {
                 app.events,
                 vec![
                     RoastEvent::new("Charge", 0.0, 195.0),
+                    RoastEvent::new("Turning Point", 9.0, 105.0),
                     RoastEvent::new("Dry End", 15.0, 156.2),
                 ]
             );
@@ -5164,6 +5200,7 @@ mod tests {
                 app.events,
                 vec![
                     RoastEvent::new("Charge", 0.0, 195.0),
+                    RoastEvent::new("Turning Point", 9.0, 105.0),
                     RoastEvent::new("Dry End", 15.0, 156.2),
                     RoastEvent::new("1st Crack", 18.0, 196.4),
                     RoastEvent::new("Drop", 21.0, 208.0),
@@ -5174,7 +5211,7 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(
                 window.find("roast-chart-events-summary").value(),
-                Some("4 events")
+                Some("5 events")
             );
             // Total roast [Charge 00:00 .. Drop 00:21] = 21s:
             // Dry = 15s (71.4%, -38.8 °C), Maillard = 3s (14.3%, +40.2 °C), Develop = 3s (14.3%, +11.6 °C)
@@ -5479,5 +5516,173 @@ mod tests {
             assert_eq!(window.find("ror-sub").value(), Some("Bean Rate of Rise"));
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn auto_generates_turning_point_after_charge_when_bt_stops_declining_and_starts_rising(
+        cx: &mut TestAppContext,
+    ) {
+        let scripted = ScriptedSource {
+            snapshots: VecDeque::from([
+                // Connected poll (On)
+                KapokSnapshot {
+                    et: Ok(198.0),
+                    bt: Ok(190.0),
+                    inlet: Ok(240.0),
+                    port_error: None,
+                },
+                // Pre-charge sample #1 (raw 00:00: BT = 190.0 °C)
+                KapokSnapshot {
+                    et: Ok(198.0),
+                    bt: Ok(190.0),
+                    inlet: Ok(240.0),
+                    port_error: None,
+                },
+                // Pre-charge sample #2 (raw 00:03: slight pre-charge dip 188.5 °C -> must NOT trigger TP)
+                KapokSnapshot {
+                    et: Ok(197.0),
+                    bt: Ok(188.5),
+                    inlet: Ok(239.0),
+                    port_error: None,
+                },
+                // Pre-charge sample #3 (raw 00:06: rises to 192.0 °C before Charge -> must NOT trigger TP; user clicks Charge!)
+                KapokSnapshot {
+                    et: Ok(200.0),
+                    bt: Ok(192.0),
+                    inlet: Ok(244.0),
+                    port_error: None,
+                },
+                // Post-charge sample #4 (rebased 00:03: BT declining to 145.0 °C -> no TP yet)
+                KapokSnapshot {
+                    et: Ok(176.0),
+                    bt: Ok(145.0),
+                    inlet: Ok(248.0),
+                    port_error: None,
+                },
+                // Post-charge sample #5 (rebased 00:06: BT declining to 98.4 °C -> minimum trough, no TP yet)
+                KapokSnapshot {
+                    et: Ok(164.0),
+                    bt: Ok(98.4),
+                    inlet: Ok(250.0),
+                    port_error: None,
+                },
+                // Post-charge sample #6 (rebased 00:09: BT flat at 98.4 °C -> stopped declining, NOT rising yet)
+                KapokSnapshot {
+                    et: Ok(163.0),
+                    bt: Ok(98.4),
+                    inlet: Ok(252.0),
+                    port_error: None,
+                },
+                // Post-charge sample #7 (rebased 00:12: BT rises to 101.2 °C -> triggers Turning Point @ 00:06, 98.4 °C!)
+                KapokSnapshot {
+                    et: Ok(166.0),
+                    bt: Ok(101.2),
+                    inlet: Ok(255.0),
+                    port_error: None,
+                },
+                // Post-charge sample #8 (rebased 00:15: minor dip 100.8 °C)
+                KapokSnapshot {
+                    et: Ok(167.0),
+                    bt: Ok(100.8),
+                    inlet: Ok(256.0),
+                    port_error: None,
+                },
+                // Post-charge sample #9 (rebased 00:18: rises to 106.5 °C -> must NOT duplicate or overwrite TP)
+                KapokSnapshot {
+                    et: Ok(171.0),
+                    bt: Ok(106.5),
+                    inlet: Ok(258.0),
+                    port_error: None,
+                },
+            ]),
+            reads: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let (handle, view) = mount_test_window(cx, size(px(1080.), px(720.)), Box::new(scripted));
+
+        // Disable all 3 Phases... checkboxes to verify Turning Point still auto-generates after manual Charge.
+        view.update(cx, |app, cx| {
+            app.set_phases_config(
+                PhasesConfig {
+                    auto_charge: false,
+                    auto_dry_end: false,
+                    dry_end_temp_c: 150.0,
+                    auto_drop: false,
+                },
+                cx,
+            );
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("on-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("start-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 1. Pre-charge dip (190.0 -> 188.5) and rise (188.5 -> 192.0) before Charge must NOT generate Turning Point.
+        cx.executor().advance_clock(POLL_INTERVAL * 2);
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.events.is_empty());
+        });
+
+        // 2. Click Charge at raw 00:06 (BT = 192.0 °C -> rebased to 00:00).
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("event-btn-charge", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 3. Advance through post-charge decline (00:03 -> 145.0 °C, 00:06 -> 98.4 °C) and flat bottom (00:09 -> 98.4 °C):
+        //    Turning Point must NOT fire while BT is still declining or flat.
+        cx.executor().advance_clock(POLL_INTERVAL * 3);
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.events, vec![RoastEvent::new("Charge", 0.0, 192.0)]);
+        });
+
+        // 4. Advance 3s -> 00:12 (BT rises from 98.4 °C to 101.2 °C):
+        //    Auto-generates 'Turning Point' at the trough (00:06, 98.4 °C)!
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.events,
+                vec![
+                    RoastEvent::new("Charge", 0.0, 192.0),
+                    RoastEvent::new("Turning Point", 6.0, 98.4),
+                ]
+            );
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("roast-chart-events-summary").value(),
+                Some("2 events")
+            );
+            assert_eq!(window.find("ror-value").value(), Some("56.0 °C/min"));
+            window.hover("roast-chart-canvas", cx);
+        })
+        .unwrap();
+
+        // 5. Subsequent minor dip-and-rise later in the roast does NOT overwrite or duplicate Turning Point.
+        cx.executor().advance_clock(POLL_INTERVAL * 2);
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.events,
+                vec![
+                    RoastEvent::new("Charge", 0.0, 192.0),
+                    RoastEvent::new("Turning Point", 6.0, 98.4),
+                ]
+            );
+        });
     }
 }

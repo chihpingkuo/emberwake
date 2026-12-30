@@ -31,6 +31,9 @@ pub(crate) const SUDDEN_BT_DROP_THRESHOLD_C: f64 = 3.0;
 /// Maximum time span (seconds) between consecutive valid BT samples to qualify as a sudden drop.
 pub(crate) const MAX_SUDDEN_DROP_WINDOW_SECS: f64 = 7.5;
 
+/// Canonical roast event name auto-generated when post-Charge Bean Temperature stops declining and starts rising.
+pub(crate) const TURNING_POINT_EVENT_NAME: &str = "Turning Point";
+
 const SECS_PER_MIN: f64 = 60.0;
 const MIN_X_SPAN_SECS: f64 = 1.0;
 const MIN_Y_SPAN_C: f64 = 0.1;
@@ -373,6 +376,52 @@ impl RoastEvent {
         )
         .into()
     }
+}
+
+/// Scans post-`Charge` Bean Temperature samples and returns `(time_secs, min_bt_c)` once Bean
+/// Temperature has declined after `charge_event` and then stopped declining and started rising.
+pub(crate) fn detect_turning_point(
+    samples: &[RoastSample],
+    charge_event: &RoastEvent,
+) -> Option<(f64, f64)> {
+    if !charge_event.time_secs.is_finite() || !charge_event.temperature_c.is_finite() {
+        return None;
+    }
+
+    let mut ref_bt = charge_event.temperature_c;
+    let mut has_declined = false;
+    let mut min_point: Option<(f64, f64)> = None;
+
+    for sample in samples {
+        if !sample.elapsed_secs.is_finite() || sample.elapsed_secs < charge_event.time_secs {
+            continue;
+        }
+        let Some(bt) = sample.bt.filter(|v| v.is_finite()) else {
+            continue;
+        };
+
+        if (sample.elapsed_secs - charge_event.time_secs).abs() < 1e-9 {
+            ref_bt = bt;
+            continue;
+        }
+
+        if !has_declined {
+            if bt < ref_bt {
+                has_declined = true;
+                min_point = Some((sample.elapsed_secs, bt));
+            } else {
+                ref_bt = bt;
+            }
+        } else if let Some((min_secs, min_bt)) = min_point {
+            if bt < min_bt {
+                min_point = Some((sample.elapsed_secs, bt));
+            } else if bt > min_bt {
+                return Some((min_secs, min_bt));
+            }
+        }
+    }
+
+    None
 }
 
 /// User-configurable X-axis (roast time in minutes) and Y-axis (temperature in °C) ranges.
@@ -2053,5 +2102,84 @@ mod tests {
         assert_eq!(latest_bt_ror(&samples[..1]), None);
         assert_eq!(latest_bt_ror(&samples[..4]), None);
         assert_eq!(latest_bt_ror(&samples[..5]), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn detects_post_charge_turning_point_only_after_bt_declines_and_starts_rising() {
+        let charge = RoastEvent::new("Charge", 0.0, 195.0);
+        let sample = |elapsed_secs: f64, bt: Option<f64>| RoastSample {
+            elapsed_secs,
+            et: Some(200.0),
+            bt,
+            inlet: Some(250.0),
+        };
+
+        // 1. Pre-charge dip-and-rise before 00:00 is ignored; declining post-charge BT has not turned yet.
+        let declining = [
+            sample(-9.0, Some(160.0)),
+            sample(-6.0, Some(150.0)),
+            sample(-3.0, Some(195.0)),
+            sample(0.0, Some(195.0)),
+            sample(3.0, Some(165.0)),
+            sample(6.0, Some(120.0)),
+            sample(9.0, Some(102.4)),
+        ];
+        assert_eq!(detect_turning_point(&declining, &charge), None);
+
+        // 2. Flat plateau at 102.4 °C still has not started rising; further dip to 102.1 °C updates minimum,
+        //    and BT sensor dropout (`None`) is skipped cleanly before rising to 103.0 °C.
+        let with_plateau_and_rise = [
+            sample(0.0, Some(195.0)),
+            sample(3.0, Some(150.0)),
+            sample(6.0, Some(102.4)),
+            sample(9.0, Some(102.4)),
+            sample(12.0, None),
+            sample(15.0, Some(102.1)),
+            sample(18.0, Some(102.1)),
+            sample(21.0, Some(103.0)),
+        ];
+        assert_eq!(
+            detect_turning_point(&with_plateau_and_rise[..7], &charge),
+            None
+        );
+        assert_eq!(
+            detect_turning_point(&with_plateau_and_rise, &charge),
+            Some((15.0, 102.1))
+        );
+
+        // 3. Monotonically rising BT after Charge (never declined) does NOT generate a Turning Point.
+        let late_charge = RoastEvent::new("Charge", 0.0, 110.0);
+        let rising_only = [
+            sample(0.0, Some(110.0)),
+            sample(3.0, Some(114.0)),
+            sample(6.0, Some(119.5)),
+        ];
+        assert_eq!(detect_turning_point(&rising_only, &late_charge), None);
+
+        // 4. Slight initial BT uptick right after Charge before beans cool probe still finds real trough.
+        let uptick_then_dip = [
+            sample(0.0, Some(195.0)),
+            sample(3.0, Some(195.6)),
+            sample(6.0, Some(160.0)),
+            sample(9.0, Some(108.5)),
+            sample(12.0, Some(110.2)),
+        ];
+        assert_eq!(
+            detect_turning_point(&uptick_then_dip, &charge),
+            Some((9.0, 108.5))
+        );
+
+        // 5. Manual Charge between polls (no sample at 0.0s) compares first post-charge sample against Charge temp.
+        let mid_poll_charge = RoastEvent::new("Charge", 0.0, 197.0);
+        let mid_poll_samples = [
+            sample(-5.0, Some(196.0)),
+            sample(-2.0, Some(197.0)),
+            sample(1.0, Some(148.0)),
+            sample(4.0, Some(151.2)),
+        ];
+        assert_eq!(
+            detect_turning_point(&mid_poll_samples, &mid_poll_charge),
+            Some((1.0, 148.0))
+        );
     }
 }
