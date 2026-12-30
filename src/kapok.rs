@@ -53,6 +53,7 @@ pub enum KapokChannel {
 
 impl KapokChannel {
     pub const ALL: [Self; 3] = [Self::Et, Self::Bt, Self::Inlet];
+    pub const DISPLAY_ORDER: [Self; 3] = [Self::Bt, Self::Et, Self::Inlet];
 
     pub const fn slave_id(self) -> u8 {
         match self {
