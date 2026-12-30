@@ -24,9 +24,10 @@ use gpui_kit::*;
 use crate::chart::{
     ChartAxisConfig, MAX_SUDDEN_DROP_WINDOW_SECS, PhasesConfig, RoastEvent, RoastEventPreset,
     RoastPhase, RoastPhaseMetrics, RoastProfilePlot, RoastSample, SUDDEN_BT_DROP_THRESHOLD_C,
-    compute_roast_phases, event_accent, find_preset_event, format_event_temp_value,
-    format_minutes_value, format_phase_percentage, format_phase_temp_diff, format_phase_time,
-    format_roast_time, format_temp_value, parse_roast_time_input, phase_accent,
+    compute_bt_ror_c_per_min, compute_roast_phases, event_accent, find_preset_event,
+    format_event_temp_value, format_minutes_value, format_phase_percentage, format_phase_temp_diff,
+    format_phase_time, format_roast_time, format_ror, format_temp_value, latest_bt_ror,
+    parse_roast_time_input, phase_accent, ror_accent,
 };
 use crate::kapok::{
     BAUD_RATE, DEFAULT_PORT_NAME, KapokChannel, KapokSerialReader, KapokSnapshot, POLL_INTERVAL,
@@ -983,6 +984,8 @@ struct Emberwake {
     charge_offset_secs: f64,
     sample_count: u64,
     latest: Option<KapokSnapshot>,
+    prev_live_bt_poll: Option<(Instant, f64)>,
+    latest_live_bt_ror: Option<f64>,
     samples: Vec<RoastSample>,
     events: Vec<RoastEvent>,
     source: Arc<Mutex<Box<dyn TemperatureSource>>>,
@@ -1020,6 +1023,8 @@ impl Emberwake {
             charge_offset_secs: 0.0,
             sample_count: 0,
             latest: None,
+            prev_live_bt_poll: None,
+            latest_live_bt_ror: None,
             samples: Vec::new(),
             events: Vec::new(),
             source: Arc::new(Mutex::new(source)),
@@ -1550,6 +1555,8 @@ impl Emberwake {
             return;
         }
         self.state = AppState::Connected;
+        self.prev_live_bt_poll = None;
+        self.latest_live_bt_ror = None;
         println!(
             "Connection: On (polling {} @ {} 8N1 every {}s)",
             DEFAULT_PORT_NAME,
@@ -1573,6 +1580,8 @@ impl Emberwake {
         self.poll_task = None;
         self.timer_task = None;
         self.latest = None;
+        self.prev_live_bt_poll = None;
+        self.latest_live_bt_ror = None;
 
         let source = Arc::clone(&self.source);
         cx.background_executor()
@@ -1598,6 +1607,8 @@ impl Emberwake {
         self.elapsed_secs = 0;
         self.charge_offset_secs = 0.0;
         self.sample_count = 0;
+        self.prev_live_bt_poll = None;
+        self.latest_live_bt_ror = None;
         self.samples.clear();
         self.events.clear();
 
@@ -1643,6 +1654,32 @@ impl Emberwake {
         cx.notify();
     }
 
+    fn update_live_bt_ror(&mut self, snapshot: &KapokSnapshot, sample_started_at: Instant) {
+        match snapshot.bt.as_ref().ok().copied().filter(|v| v.is_finite()) {
+            Some(bt) => {
+                self.latest_live_bt_ror = self.prev_live_bt_poll.and_then(|(prev_at, prev_bt)| {
+                    let dt_secs = sample_started_at
+                        .checked_duration_since(prev_at)
+                        .map(|d| d.as_secs_f64())?;
+                    compute_bt_ror_c_per_min(prev_bt, bt, dt_secs)
+                });
+                self.prev_live_bt_poll = Some((sample_started_at, bt));
+            }
+            None => {
+                self.prev_live_bt_poll = None;
+                self.latest_live_bt_ror = None;
+            }
+        }
+    }
+
+    fn current_bt_ror_c_per_min(&self) -> Option<f64> {
+        match self.state {
+            AppState::Idle => None,
+            AppState::Connected => self.latest_live_bt_ror,
+            AppState::Recording => latest_bt_ror(&self.samples),
+        }
+    }
+
     fn apply_snapshot(
         &mut self,
         snapshot: KapokSnapshot,
@@ -1652,11 +1689,13 @@ impl Emberwake {
         match self.state {
             AppState::Idle => {}
             AppState::Connected => {
+                self.update_live_bt_ror(&snapshot, sample_started_at);
                 println!(
-                    "Connected poll: ET={}, BT={}, Inlet={}",
+                    "Connected poll: ET={}, BT={}, Inlet={}, RoR={}",
                     format_temperature(Some(&snapshot.et)),
                     format_temperature(Some(&snapshot.bt)),
                     format_temperature(Some(&snapshot.inlet)),
+                    format_ror(self.latest_live_bt_ror),
                 );
                 self.latest = Some(snapshot);
             }
@@ -1681,16 +1720,18 @@ impl Emberwake {
                 self.sample_count = self.sample_count.saturating_add(1);
                 let roast_elapsed_secs =
                     Self::normalize_zero(raw_elapsed_secs - self.charge_offset_secs);
+                self.samples
+                    .push(RoastSample::from_snapshot(roast_elapsed_secs, &snapshot));
+                self.update_live_bt_ror(&snapshot, sample_started_at);
                 println!(
-                    "Sample #{} ({}): ET={}, BT={}, Inlet={}",
+                    "Sample #{} ({}): ET={}, BT={}, Inlet={}, RoR={}",
                     self.sample_count,
                     format_roast_time(roast_elapsed_secs),
                     format_temperature(Some(&snapshot.et)),
                     format_temperature(Some(&snapshot.bt)),
                     format_temperature(Some(&snapshot.inlet)),
+                    format_ror(latest_bt_ror(&self.samples)),
                 );
-                self.samples
-                    .push(RoastSample::from_snapshot(roast_elapsed_secs, &snapshot));
                 self.latest = Some(snapshot);
                 self.detect_auto_events();
             }
@@ -1928,6 +1969,71 @@ impl Emberwake {
             )
     }
 
+    fn render_ror_card(&self, cx: &App) -> impl IntoElement {
+        let ror = self.current_bt_ror_c_per_min();
+        let ror_text = format_ror(ror);
+        let has_ror = ror.is_some();
+        let bt_err = self
+            .latest
+            .as_ref()
+            .and_then(|snap| snap.bt.as_ref().err())
+            .cloned();
+        let subtitle_text = match bt_err {
+            Some(ref err) => err.clone(),
+            None => "Bean Rate of Rise".to_string(),
+        };
+        let is_err = bt_err.is_some();
+        let accent = ror_accent(cx);
+
+        h_flex()
+            .id("ror-card")
+            .test_support()
+            .w_full()
+            .px_3()
+            .py_2()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(
+                v_flex()
+                    .gap(px(2.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().size(px(8.)).rounded(px(99.)).bg(accent))
+                            .child(
+                                Label::new("RoR")
+                                    .id("ror-label")
+                                    .text_xs()
+                                    .font_semibold(),
+                            ),
+                    )
+                    .child(
+                        Label::new(subtitle_text)
+                            .id("ror-sub")
+                            .text_xs()
+                            .text_color(if is_err {
+                                cx.theme().danger
+                            } else {
+                                cx.theme().muted_foreground
+                            }),
+                    ),
+            )
+            .child(
+                Label::new(ror_text)
+                    .id("ror-value")
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_lg()
+                    .font_bold()
+                    .when(!has_ror, |this| this.text_color(cx.theme().muted_foreground)),
+            )
+    }
+
     fn render_top_right_temperatures(&self, cx: &App) -> impl IntoElement {
         let has_port_error = self.state != AppState::Idle
             && self
@@ -1986,6 +2092,7 @@ impl Emberwake {
                         KapokChannel::DISPLAY_ORDER.map(|ch| self.render_channel_card(ch, cx)),
                     ),
             )
+            .child(self.render_ror_card(cx))
     }
 
     fn render_phase_card(
@@ -2251,10 +2358,30 @@ impl Emberwake {
                             .children(
                                 KapokChannel::ALL
                                     .map(|ch| self.render_chart_legend_item(ch, cx)),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("chart-legend-ror")
+                                    .test_support()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .size(px(8.))
+                                            .rounded(px(99.))
+                                            .bg(ror_accent(cx)),
+                                    )
+                                    .child(
+                                        Label::new("RoR")
+                                            .id("chart-legend-label-ror")
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
                             ),
                     ),
             )
-            // Inner plot frame with Y-axis title, interactive plot canvas, and X-axis title
+            // Inner plot frame with left & right Y-axis titles, interactive plot canvas, and X-axis title
             .child(
                 v_flex()
                     .flex_1()
@@ -2283,6 +2410,13 @@ impl Emberwake {
                                     .id("roast-chart-summary")
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                Label::new("RoR (°C/min)")
+                                    .id("roast-chart-ror-y-label")
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(ror_accent(cx)),
                             ),
                     )
                     .child(
@@ -2564,6 +2698,7 @@ mod tests {
     };
     use crate::chart::{
         ChartAxisConfig, PhasesConfig, RoastEvent, RoastEventPreset, RoastPhase, RoastSample,
+        bt_ror_segments,
     };
     use crate::kapok::{KapokChannel, KapokSnapshot, POLL_INTERVAL, TemperatureSource};
     use gpui_kit::base::Root;
@@ -5052,6 +5187,296 @@ mod tests {
             assert_eq!(window.find("phase-time-develop").value(), Some("00:03"));
             assert_eq!(window.find("phase-pct-develop").value(), Some("14.3%"));
             assert_eq!(window.find("phase-temp-develop").value(), Some("+11.6 °C"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn displays_bt_ror_below_channel_temperatures_above_phases_and_plots_ror_curve_on_right_y_axis(
+        cx: &mut TestAppContext,
+    ) {
+        let scripted = ScriptedSource {
+            snapshots: VecDeque::from([
+                // Connected poll #1 (On -> t=0s: BT = 180.0 °C, first poll -> "--.- °C/min")
+                KapokSnapshot {
+                    et: Ok(200.0),
+                    bt: Ok(180.0),
+                    inlet: Ok(245.0),
+                    port_error: None,
+                },
+                // Connected poll #2 (+3s: BT = 180.6 °C -> +12.0 °C/min even while ET drops & Inlet errors)
+                KapokSnapshot {
+                    et: Ok(192.0),
+                    bt: Ok(180.6),
+                    inlet: Err("No sensor".to_string()),
+                    port_error: None,
+                },
+                // Recording sample #1 (Start -> 00:00: BT = 190.0 °C -> "--.- °C/min")
+                KapokSnapshot {
+                    et: Ok(205.0),
+                    bt: Ok(190.0),
+                    inlet: Ok(250.0),
+                    port_error: None,
+                },
+                // Recording sample #2 (00:03: BT = 189.1 °C -> -18.0 °C/min)
+                KapokSnapshot {
+                    et: Ok(204.0),
+                    bt: Ok(189.1),
+                    inlet: Ok(251.0),
+                    port_error: None,
+                },
+                // Recording sample #3 (00:06: BT = 190.3 °C -> +24.0 °C/min, ET errors -> BT-only unaffected)
+                KapokSnapshot {
+                    et: Err("Timeout".to_string()),
+                    bt: Ok(190.3),
+                    inlet: Ok(255.0),
+                    port_error: None,
+                },
+                // Recording sample #4 (00:09: BT = 191.2 °C -> +18.0 °C/min)
+                KapokSnapshot {
+                    et: Ok(210.0),
+                    bt: Ok(191.2),
+                    inlet: Ok(258.0),
+                    port_error: None,
+                },
+                // Recording sample #5 (00:12: BT sensor error -> "--.- °C/min" and error subtitle)
+                KapokSnapshot {
+                    et: Ok(212.0),
+                    bt: Err("No sensor".to_string()),
+                    inlet: Ok(260.0),
+                    port_error: None,
+                },
+                // Recording sample #6 (00:15: BT recovers 193.0 °C -> 1st point after gap -> "--.- °C/min")
+                KapokSnapshot {
+                    et: Ok(214.0),
+                    bt: Ok(193.0),
+                    inlet: Ok(262.0),
+                    port_error: None,
+                },
+                // Recording sample #7 (00:18: BT = 193.6 °C -> resumes at +12.0 °C/min)
+                KapokSnapshot {
+                    et: Ok(216.0),
+                    bt: Ok(193.6),
+                    inlet: Ok(264.0),
+                    port_error: None,
+                },
+            ]),
+            reads: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let win_width = px(1080.);
+        let win_height = px(720.);
+        let (handle, view) =
+            mount_test_window(cx, size(win_width, win_height), Box::new(scripted));
+
+        // 1. Verify layout:
+        //    - Right Y-axis RoR header & RoR legend item appear on the chart panel
+        //    - RoR readout card sits on the right panel strictly below all 3 channel temperature cards
+        //      and strictly above the Roasting Phases panel.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            let chart_canvas = window.find("roast-chart-canvas");
+            let temp_y_label = window.find("roast-chart-y-label");
+            let ror_y_label = window.find("roast-chart-ror-y-label");
+            let ror_legend = window.find("chart-legend-ror");
+            assert!(ror_legend.visible());
+            assert_eq!(window.find("chart-legend-label-ror").value(), Some("RoR"));
+            assert!(ror_y_label.visible());
+            assert_eq!(ror_y_label.value(), Some("RoR (°C/min)"));
+            assert!(
+                ror_y_label.bounds().left() > temp_y_label.bounds().right(),
+                "expected right Y-axis RoR label ({:?}) to the right of left Y-axis Temperature label ({:?})",
+                ror_y_label.bounds(),
+                temp_y_label.bounds()
+            );
+            assert!(
+                ror_y_label.bounds().bottom() <= chart_canvas.bounds().top(),
+                "expected right Y-axis RoR label ({:?}) above plot canvas ({:?})",
+                ror_y_label.bounds(),
+                chart_canvas.bounds()
+            );
+
+            let right_panel = window.find("roast-right-panel");
+            let ror_card = window.find("ror-card");
+            let ror_label = window.find("ror-label");
+            let ror_sub = window.find("ror-sub");
+            let ror_value = window.find("ror-value");
+            let phases_panel = window.find("roast-phases-panel");
+
+            assert!(ror_card.visible());
+            assert_eq!(ror_label.value(), Some("RoR"));
+            assert_eq!(ror_sub.value(), Some("Bean Rate of Rise"));
+            assert_eq!(ror_value.value(), Some("--.- °C/min"));
+            assert!(
+                ror_card.bounds().center().x > win_width * 0.5,
+                "expected RoR card on right half, got {:?}",
+                ror_card.bounds()
+            );
+            assert!(
+                ror_card.bounds().left() >= right_panel.bounds().left()
+                    && ror_card.bounds().right() <= right_panel.bounds().right(),
+                "expected RoR card ({:?}) inside right panel ({:?})",
+                ror_card.bounds(),
+                right_panel.bounds()
+            );
+
+            for idx in 1usize..=3 {
+                let ch_card = window.find(("channel-card", idx));
+                let ch_value = window.find(("channel-value", idx));
+                assert!(
+                    ror_card.bounds().top() >= ch_card.bounds().bottom(),
+                    "expected RoR card ({:?}) below channel card #{idx} ({:?})",
+                    ror_card.bounds(),
+                    ch_card.bounds()
+                );
+                assert!(
+                    ror_value.bounds().top() >= ch_value.bounds().bottom(),
+                    "expected RoR value ({:?}) below channel temperature value #{idx} ({:?})",
+                    ror_value.bounds(),
+                    ch_value.bounds()
+                );
+            }
+
+            assert!(
+                ror_card.bounds().bottom() <= phases_panel.bounds().top(),
+                "expected RoR card ({:?}) above Roasting Phases panel ({:?})",
+                ror_card.bounds(),
+                phases_panel.bounds()
+            );
+            for phase in RoastPhase::ALL {
+                let phase_card = window.find(phase.card_id());
+                assert!(
+                    ror_card.bounds().bottom() <= phase_card.bounds().top(),
+                    "expected RoR card ({:?}) above {} phase card ({:?})",
+                    ror_card.bounds(),
+                    phase.label(),
+                    phase_card.bounds()
+                );
+            }
+        })
+        .unwrap();
+
+        // 2. Click On -> Connected: 1st poll shows "--.- °C/min"; 2nd poll (+3s) computes live BT-only RoR.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("on-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("ror-value").value(), Some("--.- °C/min"));
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // BT rose 180.0 -> 180.6 °C over 3.0s = 12.0 °C/min (ET drop & Inlet error ignored).
+            assert_eq!(window.find("ror-value").value(), Some("12.0 °C/min"));
+            assert_eq!(window.find("ror-sub").value(), Some("Bean Rate of Rise"));
+
+            // 3. Click Start -> Recording starts fresh with Sample #1 ("--.- °C/min").
+            window.click("start-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("ror-value").value(), Some("--.- °C/min"));
+        })
+        .unwrap();
+
+        // Sample #2 @ 00:03 (BT 190.0 -> 189.1 °C = -18.0 °C/min).
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("ror-value").value(), Some("-18.0 °C/min"));
+        })
+        .unwrap();
+
+        // Sample #3 @ 00:06 (BT 189.1 -> 190.3 °C = +24.0 °C/min; ET timeout ignored).
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("ror-value").value(), Some("24.0 °C/min"));
+        })
+        .unwrap();
+
+        // Sample #4 @ 00:09 (BT 190.3 -> 191.2 °C = +18.0 °C/min) + hover chart canvas.
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("ror-value").value(), Some("18.0 °C/min"));
+            window.hover("roast-chart-canvas", cx);
+        })
+        .unwrap();
+
+        // Sample #5 @ 00:12 (BT sensor error) -> "--.- °C/min" + error subtitle.
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("ror-value").value(), Some("--.- °C/min"));
+            assert_eq!(window.find("ror-sub").value(), Some("No sensor"));
+        })
+        .unwrap();
+
+        // Sample #6 @ 00:15 (1st sample after BT recovery) -> "--.- °C/min", subtitle restored.
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("ror-value").value(), Some("--.- °C/min"));
+            assert_eq!(window.find("ror-sub").value(), Some("Bean Rate of Rise"));
+        })
+        .unwrap();
+
+        // Sample #7 @ 00:18 (BT 193.0 -> 193.6 °C = +12.0 °C/min) -> resumes second RoR curve segment.
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("ror-value").value(), Some("12.0 °C/min"));
+            window.hover("roast-chart-canvas", cx);
+        })
+        .unwrap();
+
+        view.read_with(cx, |app, _| {
+            let segments = bt_ror_segments(&app.samples);
+            assert_eq!(segments.len(), 2);
+            assert_eq!(segments[0].len(), 3);
+            assert!((segments[0][0].0 - 3.0).abs() < 1e-6 && (segments[0][0].1 - -18.0).abs() < 1e-6);
+            assert!((segments[0][1].0 - 6.0).abs() < 1e-6 && (segments[0][1].1 - 24.0).abs() < 1e-6);
+            assert!((segments[0][2].0 - 9.0).abs() < 1e-6 && (segments[0][2].1 - 18.0).abs() < 1e-6);
+            assert_eq!(segments[1].len(), 1);
+            assert!((segments[1][0].0 - 18.0).abs() < 1e-6 && (segments[1][0].1 - 12.0).abs() < 1e-6);
+        });
+
+        // 4. Stop -> Off returns RoR display to "--.- °C/min" in Idle state.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("stop-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("off-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("ror-value").value(), Some("--.- °C/min"));
+            assert_eq!(window.find("ror-sub").value(), Some("Bean Rate of Rise"));
         })
         .unwrap();
     }

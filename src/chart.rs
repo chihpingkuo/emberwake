@@ -18,6 +18,8 @@ pub(crate) const DEFAULT_X_MIN_MINS: f64 = -1.0;
 pub(crate) const DEFAULT_X_MAX_MINS: f64 = 15.0;
 pub(crate) const DEFAULT_Y_MIN_C: f64 = 0.0;
 pub(crate) const DEFAULT_Y_MAX_C: f64 = 380.0;
+pub(crate) const DEFAULT_ROR_MIN_C_PER_MIN: f64 = -20.0;
+pub(crate) const DEFAULT_ROR_MAX_C_PER_MIN: f64 = 50.0;
 
 /// Default target Bean Temperature (°C) for automatic `Dry End` detection.
 pub(crate) const DEFAULT_DRY_END_TARGET_C: f64 = 150.0;
@@ -34,11 +36,21 @@ const MIN_X_SPAN_SECS: f64 = 1.0;
 const MIN_Y_SPAN_C: f64 = 0.1;
 
 const MIN_Y_AXIS_GUTTER: f32 = 36.0;
+const MIN_ROR_AXIS_GUTTER: f32 = 32.0;
 const PLOT_TOP_PAD: f32 = 10.0;
-const PLOT_RIGHT_PAD: f32 = 16.0;
 const HOVER_DOT_SIZE: Pixels = px(8.0);
 const HOVER_HALO_SIZE: Pixels = px(18.0);
 const EVENT_DOT_SIZE: f32 = 8.0;
+
+/// Returns the accent color used for the Bean Temperature Rate of Rise (RoR) curve, axis, and readout.
+pub(crate) fn ror_accent(cx: &App) -> Hsla {
+    cx.theme().magenta
+}
+
+/// Returns the secondary right Y-axis domain (`°C/min`) used for the Bean Temperature RoR curve.
+pub(crate) const fn ror_y_domain() -> (f64, f64) {
+    (DEFAULT_ROR_MIN_C_PER_MIN, DEFAULT_ROR_MAX_C_PER_MIN)
+}
 
 /// Returns the accent color used for roast milestone event markers and labels on the chart.
 pub(crate) fn event_accent(cx: &App) -> Hsla {
@@ -674,6 +686,84 @@ pub(crate) fn format_temp_tick(temp_c: f64) -> SharedString {
     }
 }
 
+/// Formats a Rate of Rise (`°C/min`) tick on the secondary right Y-axis.
+pub(crate) fn format_ror_tick(ror_c_per_min: f64) -> SharedString {
+    let normalized = if ror_c_per_min.abs() < 1e-9 {
+        0.0
+    } else {
+        ror_c_per_min
+    };
+    if (normalized - normalized.round()).abs() < 1e-6 {
+        format!("{normalized:.0}").into()
+    } else if ((normalized * 10.0) - (normalized * 10.0).round()).abs() < 1e-6 {
+        format!("{normalized:.1}").into()
+    } else {
+        format!("{normalized:.2}").into()
+    }
+}
+
+/// Formats a Bean Temperature Rate of Rise (`°C/min`) value for live display and tooltips.
+pub(crate) fn format_ror(ror_c_per_min: Option<f64>) -> String {
+    match ror_c_per_min {
+        Some(ror) if ror.is_finite() => {
+            let rounded = (ror * 10.0).round() / 10.0;
+            let normalized = if rounded.abs() < 1e-9 { 0.0 } else { rounded };
+            format!("{normalized:.1} °C/min")
+        }
+        _ => "--.- °C/min".to_string(),
+    }
+}
+
+/// Computes Bean Temperature Rate of Rise (`°C/min`) between two consecutive finite BT readings
+/// separated by `dt_secs > 0.0`.
+pub(crate) fn compute_bt_ror_c_per_min(
+    prev_bt_c: f64,
+    curr_bt_c: f64,
+    dt_secs: f64,
+) -> Option<f64> {
+    if !prev_bt_c.is_finite()
+        || !curr_bt_c.is_finite()
+        || !dt_secs.is_finite()
+        || dt_secs <= 0.0
+    {
+        return None;
+    }
+    let rate = ((curr_bt_c - prev_bt_c) / dt_secs) * SECS_PER_MIN;
+    rate.is_finite()
+        .then_some(if rate.abs() < 1e-9 { 0.0 } else { rate })
+}
+
+/// Computes the Bean Temperature Rate of Rise (`°C/min`) at `samples[index]` using the immediately
+/// preceding sample `samples[index - 1]`. Returns `None` at index `0` or across BT sensor dropouts.
+pub(crate) fn sample_bt_ror_at(samples: &[RoastSample], index: usize) -> Option<f64> {
+    if index == 0 || index >= samples.len() {
+        return None;
+    }
+    let prev = &samples[index - 1];
+    let curr = &samples[index];
+    if !prev.elapsed_secs.is_finite() || !curr.elapsed_secs.is_finite() {
+        return None;
+    }
+    compute_bt_ror_c_per_min(prev.bt?, curr.bt?, curr.elapsed_secs - prev.elapsed_secs)
+}
+
+/// Computes per-sample Bean Temperature Rate of Rise (`°C/min`) aligned 1:1 with `samples`.
+#[cfg(test)]
+pub(crate) fn sample_bt_ror_values(samples: &[RoastSample]) -> Vec<Option<f64>> {
+    (0..samples.len())
+        .map(|ix| sample_bt_ror_at(samples, ix))
+        .collect()
+}
+
+/// Returns the Bean Temperature Rate of Rise (`°C/min`) at the most recent recorded sample,
+/// or `None` when fewer than 2 contiguous valid BT samples exist at the tail.
+pub(crate) fn latest_bt_ror(samples: &[RoastSample]) -> Option<f64> {
+    samples
+        .len()
+        .checked_sub(1)
+        .and_then(|last_ix| sample_bt_ror_at(samples, last_ix))
+}
+
 /// Clean round X-axis tick values (in seconds) across `x_min_secs..=x_max_secs`.
 pub(crate) fn time_axis_ticks(x_min_secs: f64, x_max_secs: f64) -> Vec<f64> {
     if !x_min_secs.is_finite() || !x_max_secs.is_finite() || x_max_secs <= x_min_secs {
@@ -740,6 +830,14 @@ pub(crate) fn temp_axis_ticks(y_min: f64, y_max: f64) -> Vec<f64> {
     }
 }
 
+/// Clean round secondary right Y-axis RoR tick values (`°C/min`) from `ror_min` to `ror_max`.
+pub(crate) fn ror_axis_ticks(ror_min: f64, ror_max: f64) -> Vec<f64> {
+    if !ror_min.is_finite() || !ror_max.is_finite() || ror_max <= ror_min {
+        return vec![-20.0, -10.0, 0.0, 10.0, 20.0, 30.0, 40.0, 50.0];
+    }
+    temp_axis_ticks(ror_min, ror_max)
+}
+
 /// Splits a channel's valid readings into contiguous `(elapsed_secs, temp_c)` segments
 /// so sensor dropouts leave an honest gap instead of interpolating across missing data.
 pub(crate) fn channel_segments(
@@ -767,6 +865,27 @@ pub(crate) fn channel_segments(
     segments
 }
 
+/// Splits Bean Temperature Rate of Rise (`°C/min`) points into contiguous `(elapsed_secs, ror)`
+/// segments so BT sensor dropouts leave an honest gap instead of interpolating across missing data.
+pub(crate) fn bt_ror_segments(samples: &[RoastSample]) -> Vec<Vec<(f64, f64)>> {
+    let mut segments: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut current: Vec<(f64, f64)> = Vec::new();
+
+    for (ix, sample) in samples.iter().enumerate() {
+        if let Some(ror) = sample_bt_ror_at(samples, ix) {
+            current.push((sample.elapsed_secs, ror));
+        } else if !current.is_empty() {
+            segments.push(std::mem::take(&mut current));
+        }
+    }
+
+    if !current.is_empty() {
+        segments.push(current);
+    }
+
+    segments
+}
+
 #[derive(Clone)]
 struct PlotGeometry {
     plot_left: f32,
@@ -777,18 +896,26 @@ struct PlotGeometry {
     x_max: f64,
     y_min: f64,
     y_max: f64,
+    ror_min: f64,
+    ror_max: f64,
     x_scale: ScaleLinear<f64>,
     y_scale: ScaleLinear<f64>,
+    ror_scale: ScaleLinear<f64>,
 }
 
 impl PlotGeometry {
-    fn compute(bounds: Bounds<Pixels>, y_gutter: f32, axis_config: ChartAxisConfig) -> Option<Self> {
+    fn compute(
+        bounds: Bounds<Pixels>,
+        y_gutter: f32,
+        ror_gutter: f32,
+        axis_config: ChartAxisConfig,
+    ) -> Option<Self> {
         let total_w = bounds.size.width.as_f32();
         let total_h = bounds.size.height.as_f32();
         let x_gutter = axis_gutter(px(TEXT_SIZE)) + 2.0;
 
         let plot_left = y_gutter.max(MIN_Y_AXIS_GUTTER);
-        let plot_right = total_w - PLOT_RIGHT_PAD;
+        let plot_right = total_w - ror_gutter.max(MIN_ROR_AXIS_GUTTER);
         let plot_top = PLOT_TOP_PAD;
         let plot_bottom = total_h - x_gutter;
 
@@ -798,9 +925,11 @@ impl PlotGeometry {
 
         let (x_min, x_max) = axis_config.x_domain_secs();
         let (y_min, y_max) = axis_config.y_domain_c();
+        let (ror_min, ror_max) = ror_y_domain();
 
         let x_scale = ScaleLinear::new([x_min, x_max], [plot_left, plot_right]);
         let y_scale = ScaleLinear::new([y_min, y_max], [plot_bottom, plot_top]);
+        let ror_scale = ScaleLinear::new([ror_min, ror_max], [plot_bottom, plot_top]);
 
         Some(Self {
             plot_left,
@@ -811,8 +940,11 @@ impl PlotGeometry {
             x_max,
             y_min,
             y_max,
+            ror_min,
+            ror_max,
             x_scale,
             y_scale,
+            ror_scale,
         })
     }
 
@@ -832,13 +964,15 @@ impl PlotGeometry {
     }
 }
 
-/// Interactive multi-series GPUI plot rendering ET, BT, and Inlet temperatures vs. roast time,
+/// Interactive multi-series GPUI plot rendering ET, BT, and Inlet temperatures vs. roast time
+/// on the left Y-axis, Bean Temperature Rate of Rise (RoR) on a secondary right Y-axis,
 /// plus marked roasting milestone events `(name, time, temperature)`.
 pub(crate) struct RoastProfilePlot {
     samples: Vec<RoastSample>,
     events: Vec<RoastEvent>,
     axis_config: ChartAxisConfig,
     y_label_gutter: f32,
+    ror_label_gutter: f32,
 }
 
 impl RoastProfilePlot {
@@ -852,6 +986,7 @@ impl RoastProfilePlot {
             events,
             axis_config,
             y_label_gutter: MIN_Y_AXIS_GUTTER,
+            ror_label_gutter: MIN_ROR_AXIS_GUTTER,
         }
     }
 }
@@ -881,18 +1016,29 @@ impl Plot for RoastProfilePlot {
             .map(format_temp_tick)
             .map(|label| measure_text_width(&label, px(TEXT_SIZE), window) + TEXT_GAP * 4.0)
             .fold(MIN_Y_AXIS_GUTTER, f32::max);
+        let (ror_min, ror_max) = ror_y_domain();
+        self.ror_label_gutter = ror_axis_ticks(ror_min, ror_max)
+            .into_iter()
+            .map(format_ror_tick)
+            .map(|label| measure_text_width(&label, px(TEXT_SIZE), window) + TEXT_GAP * 4.0)
+            .fold(MIN_ROR_AXIS_GUTTER, f32::max);
         vec![]
     }
 
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        let Some(geom) = PlotGeometry::compute(bounds, self.y_label_gutter, self.axis_config)
-        else {
+        let Some(geom) = PlotGeometry::compute(
+            bounds,
+            self.y_label_gutter,
+            self.ror_label_gutter,
+            self.axis_config,
+        ) else {
             return;
         };
 
         let plot_rect = geom.plot_bounds(bounds);
         let x_ticks = time_axis_ticks(geom.x_min, geom.x_max);
         let y_ticks = temp_axis_ticks(geom.y_min, geom.y_max);
+        let ror_ticks = ror_axis_ticks(geom.ror_min, geom.ror_max);
 
         // 1. Dashed interior grid lines at X (time) and Y (temperature) ticks,
         //    omitting ticks that sit directly on top of the solid left/bottom axis lines.
@@ -945,6 +1091,14 @@ impl Plot for RoastProfilePlot {
             .y_axis(true)
             .paint(&plot_rect, window, cx);
 
+        // Secondary right Y-axis line for Bean Temperature RoR (°C/min).
+        PlotAxis::new()
+            .stroke(cx.theme().border)
+            .x_axis(false)
+            .y(px(geom.plot_width()))
+            .y_axis(true)
+            .paint(&plot_rect, window, cx);
+
         let y_labels: Vec<Text> = y_ticks
             .into_iter()
             .filter_map(|temp| {
@@ -962,7 +1116,26 @@ impl Plot for RoastProfilePlot {
             .collect();
         PlotLabel::new(y_labels).paint(&bounds, window, cx);
 
-        // 3. Multi-channel temperature curves (ET, BT, Inlet), clipped to the plot frame.
+        let ror_color = ror_accent(cx);
+        let ror_y_labels: Vec<Text> = ror_ticks
+            .into_iter()
+            .filter_map(|ror| {
+                let y_px = geom.ror_scale.tick(&ror)?;
+                let label_y = (y_px - TEXT_SIZE * 0.5).max(0.0);
+                Some(
+                    Text::new(
+                        format_ror_tick(ror),
+                        point(px(geom.plot_right + TEXT_GAP * 3.0), px(label_y)),
+                        ror_color,
+                    )
+                    .align(TextAlign::Left),
+                )
+            })
+            .collect();
+        PlotLabel::new(ror_y_labels).paint(&bounds, window, cx);
+
+        // 3. Multi-channel temperature curves (ET, BT, Inlet) on left Y-axis and
+        //    Bean Temperature Rate of Rise (RoR) curve on right Y-axis, clipped to the plot frame.
         const LINE_STROKE_WIDTH: Pixels = px(2.0);
         let bleed = px(1.0);
         let clip_mask = ContentMask {
@@ -1004,6 +1177,36 @@ impl Plot for RoastProfilePlot {
 
                 prepared_lines.push(line);
             }
+        }
+
+        for segment in bt_ror_segments(&self.samples) {
+            let projected: Vec<(f32, f32)> = segment
+                .into_iter()
+                .filter_map(|(secs, ror)| {
+                    let x = geom.x_scale.tick(&secs)?;
+                    let y = geom.ror_scale.tick(&ror)?;
+                    (x.is_finite() && y.is_finite()).then_some((x, y))
+                })
+                .collect();
+
+            if projected.is_empty() {
+                continue;
+            }
+
+            let is_single_point = projected.len() == 1;
+            let mut line = Line::new()
+                .data(projected)
+                .x(|(x, _)| Some(*x))
+                .y(|(_, y)| Some(*y))
+                .stroke(ror_color)
+                .stroke_width(LINE_STROKE_WIDTH)
+                .curve(Curve::Linear);
+
+            if is_single_point {
+                line = line.dot().dot_size(LINE_STROKE_WIDTH).dot_fill(ror_color);
+            }
+
+            prepared_lines.push(line);
         }
 
         if !prepared_lines.is_empty() {
@@ -1128,7 +1331,12 @@ impl Plot for RoastProfilePlot {
         if self.samples.is_empty() && self.events.is_empty() {
             return None;
         }
-        let geom = PlotGeometry::compute(bounds, self.y_label_gutter, self.axis_config)?;
+        let geom = PlotGeometry::compute(
+            bounds,
+            self.y_label_gutter,
+            self.ror_label_gutter,
+            self.axis_config,
+        )?;
         let px_x = position.x.as_f32();
         let px_y = position.y.as_f32();
 
@@ -1205,7 +1413,7 @@ impl Plot for RoastProfilePlot {
         }
 
         let (nearest_ix, sample, sample_x) = nearest_sample?;
-        let dots: Vec<Point<Pixels>> = KapokChannel::ALL
+        let mut dots: Vec<Point<Pixels>> = KapokChannel::ALL
             .into_iter()
             .filter_map(|ch| {
                 let temp = sample.reading(ch)?;
@@ -1216,6 +1424,14 @@ impl Plot for RoastProfilePlot {
                 Some(point(px(sample_x), px(y)))
             })
             .collect();
+
+        if let Some(ror) = sample_bt_ror_at(&self.samples, nearest_ix)
+            && ror >= geom.ror_min
+            && ror <= geom.ror_max
+            && let Some(y) = geom.ror_scale.tick(&ror)
+        {
+            dots.push(point(px(sample_x), px(y)));
+        }
 
         Some(TooltipState::new(
             nearest_ix,
@@ -1232,8 +1448,14 @@ impl Plot for RoastProfilePlot {
         _window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let geom = PlotGeometry::compute(bounds, self.y_label_gutter, self.axis_config)?;
+        let geom = PlotGeometry::compute(
+            bounds,
+            self.y_label_gutter,
+            self.ror_label_gutter,
+            self.axis_config,
+        )?;
         let ev_color = event_accent(cx);
+        let ror_color = ror_accent(cx);
 
         if state.index >= self.samples.len() {
             let ev = self.events.get(state.index - self.samples.len())?;
@@ -1296,6 +1518,24 @@ impl Plot for RoastProfilePlot {
             })
             .collect();
 
+        let bt_ror = sample_bt_ror_at(&self.samples, state.index);
+        if let Some(ror) = bt_ror
+            && ror >= geom.ror_min
+            && ror <= geom.ror_max
+            && let (Some(x), Some(y)) = (
+                geom.x_scale.tick(&sample.elapsed_secs),
+                geom.ror_scale.tick(&ror),
+            )
+        {
+            dots.push(
+                Dot::new(point(px(x), px(y)))
+                    .size(HOVER_DOT_SIZE)
+                    .halo(HOVER_HALO_SIZE)
+                    .stroke(cx.theme().background)
+                    .fill(ror_color),
+            );
+        }
+
         let coincidental_events: Vec<&RoastEvent> = self
             .events
             .iter()
@@ -1338,6 +1578,7 @@ impl Plot for RoastProfilePlot {
             };
             tooltip = tooltip.row(channel_accent(ch, cx), ch.label(), value_text);
         }
+        tooltip = tooltip.row(ror_color, "RoR", format_ror(bt_ror));
 
         for ev in coincidental_events {
             tooltip = tooltip.row(
@@ -1465,9 +1706,11 @@ mod tests {
     fn plot_geometry_maps_default_and_custom_axis_ranges_accurately() {
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(452.0), px(330.0)));
 
-        // Default config: X = -1.0..=15.0 min (-60..=900s), Y = 0..=300 °C.
+        // Default config: X = -1.0..=15.0 min (-60..=900s), Y = 0..=380 °C, RoR = -20..=50 °C/min.
         let default_geom =
-            PlotGeometry::compute(bounds, 36.0, ChartAxisConfig::default()).expect("valid geom");
+            PlotGeometry::compute(bounds, 36.0, 32.0, ChartAxisConfig::default())
+                .expect("valid geom");
+        assert!(default_geom.plot_right <= bounds.size.width.as_f32() - MIN_ROR_AXIS_GUTTER + 1e-3);
         let x_minus_60 = default_geom.x_scale.tick(&-60.0).unwrap();
         let x_zero = default_geom.x_scale.tick(&0.0).unwrap();
         let x_900 = default_geom.x_scale.tick(&900.0).unwrap();
@@ -1487,10 +1730,29 @@ mod tests {
         assert!((y_mid - (default_geom.plot_top + default_geom.plot_height() * 0.5)).abs() < 1e-3);
         assert!((y_max - default_geom.plot_top).abs() < 1e-3);
 
+        let ror_min = default_geom
+            .ror_scale
+            .tick(&DEFAULT_ROR_MIN_C_PER_MIN)
+            .unwrap();
+        let ror_mid = default_geom
+            .ror_scale
+            .tick(&((DEFAULT_ROR_MIN_C_PER_MIN + DEFAULT_ROR_MAX_C_PER_MIN) * 0.5))
+            .unwrap();
+        let ror_max = default_geom
+            .ror_scale
+            .tick(&DEFAULT_ROR_MAX_C_PER_MIN)
+            .unwrap();
+        assert!((ror_min - default_geom.plot_bottom).abs() < 1e-3);
+        assert!(
+            (ror_mid - (default_geom.plot_top + default_geom.plot_height() * 0.5)).abs() < 1e-3
+        );
+        assert!((ror_max - default_geom.plot_top).abs() < 1e-3);
+
         // Custom config: X = 0.0..=10.0 min (0..=600s), Y = 100..=200 °C.
         let custom_geom = PlotGeometry::compute(
             bounds,
             36.0,
+            32.0,
             ChartAxisConfig {
                 x_min_mins: 0.0,
                 x_max_mins: 10.0,
@@ -1700,5 +1962,96 @@ mod tests {
         assert!(PhasesConfig::from_inputs(false, true, "0", false).is_err());
         assert!(PhasesConfig::from_inputs(false, true, "-20", false).is_err());
         assert!(PhasesConfig::from_inputs(false, true, "600", false).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn computes_and_formats_bt_only_ror_and_splits_segments_across_bt_dropouts() {
+        assert_eq!(ror_y_domain(), (-20.0, 50.0));
+        assert_eq!(
+            ror_axis_ticks(-20.0, 50.0),
+            vec![-20.0, -10.0, 0.0, 10.0, 20.0, 30.0, 40.0, 50.0]
+        );
+        assert_eq!(format_ror_tick(-20.0).as_ref(), "-20");
+        assert_eq!(format_ror_tick(0.0).as_ref(), "0");
+        assert_eq!(format_ror_tick(12.5).as_ref(), "12.5");
+
+        assert_eq!(format_ror(None), "--.- °C/min");
+        assert_eq!(format_ror(Some(f64::NAN)), "--.- °C/min");
+        assert_eq!(format_ror(Some(f64::INFINITY)), "--.- °C/min");
+        assert_eq!(format_ror(Some(0.0)), "0.0 °C/min");
+        assert_eq!(format_ror(Some(-0.02)), "0.0 °C/min");
+        assert_eq!(format_ror(Some(14.56)), "14.6 °C/min");
+        assert_eq!(format_ror(Some(-18.3)), "-18.3 °C/min");
+
+        assert!((compute_bt_ror_c_per_min(150.0, 150.9, 3.0).unwrap() - 18.0).abs() < 1e-9);
+        assert!((compute_bt_ror_c_per_min(190.0, 189.1, 3.0).unwrap() - -18.0).abs() < 1e-9);
+        assert_eq!(compute_bt_ror_c_per_min(150.0, 150.0, 3.0), Some(0.0));
+        assert_eq!(compute_bt_ror_c_per_min(150.0, 151.0, 0.0), None);
+        assert_eq!(compute_bt_ror_c_per_min(150.0, 151.0, -3.0), None);
+
+        assert_eq!(latest_bt_ror(&[]), None);
+
+        // ET and Inlet swings or sensor errors do NOT affect Bean-Temperature-only RoR;
+        // a BT sensor dropout leaves an honest gap without bridging across missing data.
+        let samples = [
+            RoastSample {
+                elapsed_secs: -3.0,
+                et: Some(210.0),
+                bt: Some(150.0),
+                inlet: Some(260.0),
+            },
+            RoastSample {
+                elapsed_secs: 0.0,
+                et: None,
+                bt: Some(150.6),
+                inlet: None,
+            },
+            RoastSample {
+                elapsed_secs: 3.0,
+                et: Some(180.0),
+                bt: Some(151.5),
+                inlet: Some(300.0),
+            },
+            RoastSample {
+                elapsed_secs: 6.0,
+                et: Some(185.0),
+                bt: None,
+                inlet: Some(270.0),
+            },
+            RoastSample {
+                elapsed_secs: 9.0,
+                et: Some(190.0),
+                bt: Some(153.0),
+                inlet: Some(275.0),
+            },
+            RoastSample {
+                elapsed_secs: 12.0,
+                et: Some(195.0),
+                bt: Some(153.5),
+                inlet: Some(280.0),
+            },
+        ];
+
+        let ror_vals = sample_bt_ror_values(&samples);
+        assert_eq!(ror_vals.len(), samples.len());
+        assert_eq!(ror_vals[0], None);
+        assert!((ror_vals[1].unwrap() - 12.0).abs() < 1e-6);
+        assert!((ror_vals[2].unwrap() - 18.0).abs() < 1e-6);
+        assert_eq!(ror_vals[3], None);
+        assert_eq!(ror_vals[4], None);
+        assert!((ror_vals[5].unwrap() - 10.0).abs() < 1e-6);
+
+        let segments = bt_ror_segments(&samples);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].len(), 2);
+        assert!((segments[0][0].0 - 0.0).abs() < 1e-6 && (segments[0][0].1 - 12.0).abs() < 1e-6);
+        assert!((segments[0][1].0 - 3.0).abs() < 1e-6 && (segments[0][1].1 - 18.0).abs() < 1e-6);
+        assert_eq!(segments[1].len(), 1);
+        assert!((segments[1][0].0 - 12.0).abs() < 1e-6 && (segments[1][0].1 - 10.0).abs() < 1e-6);
+
+        assert!((latest_bt_ror(&samples).unwrap() - 10.0).abs() < 1e-6);
+        assert_eq!(latest_bt_ror(&samples[..1]), None);
+        assert_eq!(latest_bt_ror(&samples[..4]), None);
+        assert_eq!(latest_bt_ror(&samples[..5]), None);
     }
 }
