@@ -19,6 +19,16 @@ pub(crate) const DEFAULT_X_MAX_MINS: f64 = 15.0;
 pub(crate) const DEFAULT_Y_MIN_C: f64 = 0.0;
 pub(crate) const DEFAULT_Y_MAX_C: f64 = 380.0;
 
+/// Default target Bean Temperature (°C) for automatic `Dry End` detection.
+pub(crate) const DEFAULT_DRY_END_TARGET_C: f64 = 150.0;
+pub(crate) const MIN_DRY_END_TARGET_C: f64 = 0.1;
+pub(crate) const MAX_DRY_END_TARGET_C: f64 = 500.0;
+
+/// Minimum sudden Bean Temperature drop (°C) across 1–2 poll intervals to auto-detect `Charge` or `Drop`.
+pub(crate) const SUDDEN_BT_DROP_THRESHOLD_C: f64 = 3.0;
+/// Maximum time span (seconds) between consecutive valid BT samples to qualify as a sudden drop.
+pub(crate) const MAX_SUDDEN_DROP_WINDOW_SECS: f64 = 7.5;
+
 const SECS_PER_MIN: f64 = 60.0;
 const MIN_X_SPAN_SECS: f64 = 1.0;
 const MIN_Y_SPAN_C: f64 = 0.1;
@@ -457,6 +467,57 @@ impl ChartAxisConfig {
             format_temp_value(self.y_min_c),
             format_temp_value(self.y_max_c),
         )
+    }
+}
+
+/// User-configurable automatic phase milestone event detection settings (`Config -> Phases...`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PhasesConfig {
+    pub auto_charge: bool,
+    pub auto_dry_end: bool,
+    pub dry_end_temp_c: f64,
+    pub auto_drop: bool,
+}
+
+impl Default for PhasesConfig {
+    fn default() -> Self {
+        Self {
+            auto_charge: true,
+            auto_dry_end: true,
+            dry_end_temp_c: DEFAULT_DRY_END_TARGET_C,
+            auto_drop: true,
+        }
+    }
+}
+
+impl PhasesConfig {
+    pub(crate) fn from_inputs(
+        auto_charge: bool,
+        auto_dry_end: bool,
+        dry_end_temp_str: &str,
+        auto_drop: bool,
+    ) -> Result<Self, String> {
+        let dry_end_temp_c = dry_end_temp_str
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| "Enter a valid number for target Dry End temperature (°C).".to_string())?;
+
+        if !(MIN_DRY_END_TARGET_C..=MAX_DRY_END_TARGET_C).contains(&dry_end_temp_c) {
+            return Err(format!(
+                "Target Dry End temperature must be between {} and {} °C.",
+                format_temp_value(MIN_DRY_END_TARGET_C),
+                format_temp_value(MAX_DRY_END_TARGET_C),
+            ));
+        }
+
+        Ok(Self {
+            auto_charge,
+            auto_dry_end,
+            dry_end_temp_c,
+            auto_drop,
+        })
     }
 }
 
@@ -1610,5 +1671,34 @@ mod tests {
         assert_eq!(format_phase_percentage(offset_phases[1].as_ref()), "40.0%");
         assert_eq!(format_phase_time(offset_phases[2].as_ref()), "02:00");
         assert_eq!(format_phase_percentage(offset_phases[2].as_ref()), "20.0%");
+    }
+
+    #[::core::prelude::v1::test]
+    fn phases_config_defaults_to_150c_and_validates_target_dry_end_temperature() {
+        let defaults = PhasesConfig::default();
+        assert_eq!(
+            defaults,
+            PhasesConfig {
+                auto_charge: true,
+                auto_dry_end: true,
+                dry_end_temp_c: 150.0,
+                auto_drop: true,
+            }
+        );
+
+        assert_eq!(
+            PhasesConfig::from_inputs(true, true, " 155.5 ", true),
+            Ok(PhasesConfig {
+                auto_charge: true,
+                auto_dry_end: true,
+                dry_end_temp_c: 155.5,
+                auto_drop: true,
+            })
+        );
+        assert!(PhasesConfig::from_inputs(false, true, "", false).is_err());
+        assert!(PhasesConfig::from_inputs(false, true, "abc", false).is_err());
+        assert!(PhasesConfig::from_inputs(false, true, "0", false).is_err());
+        assert!(PhasesConfig::from_inputs(false, true, "-20", false).is_err());
+        assert!(PhasesConfig::from_inputs(false, true, "600", false).is_err());
     }
 }

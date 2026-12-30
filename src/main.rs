@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::{
     ActiveTheme, GlobalState, Sizable, Size, StyledExt, WindowExt as _,
     button::{Button, ButtonVariants},
+    checkbox::Checkbox,
     dialog::DialogFooter,
     h_flex,
     input::{Input, InputEvent, InputState, NumberInput},
@@ -21,8 +22,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::chart::{
-    ChartAxisConfig, RoastEvent, RoastEventPreset, RoastPhase, RoastPhaseMetrics,
-    RoastProfilePlot, RoastSample, compute_roast_phases, event_accent, format_event_temp_value,
+    ChartAxisConfig, MAX_SUDDEN_DROP_WINDOW_SECS, PhasesConfig, RoastEvent, RoastEventPreset,
+    RoastPhase, RoastPhaseMetrics, RoastProfilePlot, RoastSample, SUDDEN_BT_DROP_THRESHOLD_C,
+    compute_roast_phases, event_accent, find_preset_event, format_event_temp_value,
     format_minutes_value, format_phase_percentage, format_phase_temp_diff, format_phase_time,
     format_roast_time, format_temp_value, parse_roast_time_input, phase_accent,
 };
@@ -31,13 +33,15 @@ use crate::kapok::{
     TemperatureSource,
 };
 
-actions!(emberwake, [OpenAxisConfig, OpenEditEvents]);
+actions!(emberwake, [OpenAxisConfig, OpenEditEvents, OpenPhasesConfig]);
 
 pub(crate) const CONFIG_MENU_LABEL: &str = "Config";
 pub(crate) const AXIS_CONFIG_MENU_ITEM_LABEL: &str = "Chart Axis Range...";
 pub(crate) const AXIS_CONFIG_DIALOG_TITLE: &str = "Chart Axis Range";
 pub(crate) const EDIT_EVENTS_MENU_ITEM_LABEL: &str = "Edit Events...";
 pub(crate) const EDIT_EVENTS_DIALOG_TITLE: &str = "Edit Events";
+pub(crate) const PHASES_CONFIG_MENU_ITEM_LABEL: &str = "Phases...";
+pub(crate) const PHASES_CONFIG_DIALOG_TITLE: &str = "Phases";
 
 const ROAST_CLOCK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -45,6 +49,7 @@ fn build_app_menus() -> Vec<Menu> {
     vec![Menu::new(CONFIG_MENU_LABEL).items([
         MenuItem::action(AXIS_CONFIG_MENU_ITEM_LABEL, OpenAxisConfig),
         MenuItem::action(EDIT_EVENTS_MENU_ITEM_LABEL, OpenEditEvents),
+        MenuItem::action(PHASES_CONFIG_MENU_ITEM_LABEL, OpenPhasesConfig),
     ])]
 }
 
@@ -711,6 +716,243 @@ impl Render for EditEventsForm {
     }
 }
 
+struct PhasesConfigForm {
+    emberwake: WeakEntity<Emberwake>,
+    auto_charge: bool,
+    auto_dry_end: bool,
+    dry_end_temp_input: Entity<InputState>,
+    auto_drop: bool,
+    error_message: Option<String>,
+    error_temp_input: Option<SharedString>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl PhasesConfigForm {
+    fn new(
+        initial: PhasesConfig,
+        emberwake: WeakEntity<Emberwake>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let dry_end_temp_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(format_temp_value(initial.dry_end_temp_c))
+                .step(1.0)
+        });
+
+        let subscription = cx.subscribe(&dry_end_temp_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && this.error_message.take().is_some() {
+                this.error_temp_input = None;
+                cx.notify();
+            }
+        });
+
+        Self {
+            emberwake,
+            auto_charge: initial.auto_charge,
+            auto_dry_end: initial.auto_dry_end,
+            dry_end_temp_input,
+            auto_drop: initial.auto_drop,
+            error_message: None,
+            error_temp_input: None,
+            _subscriptions: vec![subscription],
+        }
+    }
+
+    fn try_apply(&mut self, cx: &mut Context<Self>) -> bool {
+        let raw_temp = self.dry_end_temp_input.read(cx).value();
+        match PhasesConfig::from_inputs(
+            self.auto_charge,
+            self.auto_dry_end,
+            &raw_temp,
+            self.auto_drop,
+        ) {
+            Ok(config) => {
+                self.error_message = None;
+                self.error_temp_input = None;
+                let _ = self.emberwake.update(cx, |app, cx| {
+                    app.set_phases_config(config, cx);
+                });
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+                self.error_temp_input = Some(raw_temp);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn reset_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let defaults = PhasesConfig::default();
+        self.auto_charge = defaults.auto_charge;
+        self.auto_dry_end = defaults.auto_dry_end;
+        self.auto_drop = defaults.auto_drop;
+        self.dry_end_temp_input.update(cx, |state, cx| {
+            state.set_value(format_temp_value(defaults.dry_end_temp_c), window, cx);
+        });
+        self.error_message = None;
+        self.error_temp_input = None;
+        cx.notify();
+    }
+}
+
+impl Render for PhasesConfigForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self
+            .error_temp_input
+            .as_ref()
+            .is_some_and(|snapshot| *snapshot != self.dry_end_temp_input.read(cx).value())
+        {
+            self.error_message = None;
+            self.error_temp_input = None;
+        }
+
+        v_flex()
+            .id("phases-config-panel")
+            .test_support()
+            .w_full()
+            .gap_3()
+            .child(
+                Label::new(
+                    "Configure automatic roasting milestone event detection based on Bean Temperature (BT).",
+                )
+                .id("phases-config-description")
+                .text_xs()
+                .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                v_flex()
+                    .id("phases-charge-section")
+                    .test_support()
+                    .w_full()
+                    .p_3()
+                    .gap_1p5()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().group_box)
+                    .child(
+                        Checkbox::new("phases-auto-charge-checkbox")
+                            .label("Automatic Charge detection")
+                            .checked(self.auto_charge)
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.auto_charge = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Label::new(
+                            "Auto-generates the Charge event (00:00) when Bean Temperature drops suddenly.",
+                        )
+                        .id("phases-auto-charge-hint")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("phases-dry-end-section")
+                    .test_support()
+                    .w_full()
+                    .p_3()
+                    .gap_2()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().group_box)
+                    .child(
+                        Checkbox::new("phases-auto-dry-end-checkbox")
+                            .label("Automatic Dry End detection")
+                            .checked(self.auto_dry_end)
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.auto_dry_end = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Label::new(
+                            "Auto-generates the Dry End event when Bean Temperature reaches the target temperature.",
+                        )
+                        .id("phases-auto-dry-end-hint")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                Label::new("Target Dry End Temperature")
+                                    .id("dry-end-temp-label")
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .id("dry-end-temp-field")
+                                    .test_support()
+                                    .w(px(156.))
+                                    .flex_shrink_0()
+                                    .child(
+                                        NumberInput::new(&self.dry_end_temp_input)
+                                            .accessibility_label(
+                                                "Target Dry End Temperature (°C)",
+                                            )
+                                            .suffix(
+                                                Label::new("°C")
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("phases-drop-section")
+                    .test_support()
+                    .w_full()
+                    .p_3()
+                    .gap_1p5()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().group_box)
+                    .child(
+                        Checkbox::new("phases-auto-drop-checkbox")
+                            .label("Automatic Drop detection")
+                            .checked(self.auto_drop)
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.auto_drop = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Label::new(
+                            "Auto-generates the Drop event when Bean Temperature drops suddenly (only after 1st Crack).",
+                        )
+                        .id("phases-auto-drop-hint")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                    ),
+            )
+            .when_some(self.error_message.clone(), |this, err| {
+                this.child(
+                    Label::new(err)
+                        .id("phases-config-error")
+                        .text_xs()
+                        .text_color(cx.theme().danger),
+                )
+            })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AppState {
     Idle,
@@ -732,6 +974,7 @@ struct Emberwake {
     focus_handle: FocusHandle,
     menu_bar: Entity<AppMenuBar>,
     axis_config: ChartAxisConfig,
+    phases_config: PhasesConfig,
     state: AppState,
     poll_session_id: u64,
     roast_session_id: u64,
@@ -768,6 +1011,7 @@ impl Emberwake {
             focus_handle,
             menu_bar,
             axis_config: ChartAxisConfig::default(),
+            phases_config: PhasesConfig::default(),
             state: AppState::Idle,
             poll_session_id: 0,
             roast_session_id: 0,
@@ -807,6 +1051,13 @@ impl Emberwake {
     fn set_axis_config(&mut self, axis_config: ChartAxisConfig, cx: &mut Context<Self>) {
         if self.axis_config != axis_config {
             self.axis_config = axis_config;
+            cx.notify();
+        }
+    }
+
+    fn set_phases_config(&mut self, phases_config: PhasesConfig, cx: &mut Context<Self>) {
+        if self.phases_config != phases_config {
+            self.phases_config = phases_config;
             cx.notify();
         }
     }
@@ -1005,6 +1256,76 @@ impl Emberwake {
                                 )
                                 .child(
                                     Button::new("edit-events-apply")
+                                        .primary()
+                                        .label("Apply")
+                                        .on_click(move |_, window, cx| {
+                                            if form_for_apply.update(cx, |f, cx| f.try_apply(cx)) {
+                                                window.close_dialog(cx);
+                                            }
+                                        }),
+                                ),
+                        ),
+                )
+        });
+    }
+
+    fn on_open_phases_config(
+        &mut self,
+        _: &OpenPhasesConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_phases_config_dialog(window, cx);
+    }
+
+    fn open_phases_config_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+
+        let initial = self.phases_config;
+        let emberwake = cx.weak_entity();
+        let form = cx.new(|cx| PhasesConfigForm::new(initial, emberwake, window, cx));
+        let temp_input = form.read(cx).dry_end_temp_input.clone();
+        let initial_focus = Cell::new(true);
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                temp_input.focus_handle(cx).focus(window, cx);
+            }
+
+            let form_for_ok = form.clone();
+            let form_for_reset = form.clone();
+            let form_for_apply = form.clone();
+
+            dialog
+                .title(PHASES_CONFIG_DIALOG_TITLE)
+                .w(px(500.))
+                .on_ok(move |_, _, cx| form_for_ok.update(cx, |f, cx| f.try_apply(cx)))
+                .child(form.clone())
+                .footer(
+                    DialogFooter::new()
+                        .w_full()
+                        .justify_between()
+                        .child(
+                            Button::new("phases-config-reset")
+                                .ghost()
+                                .label("Reset Defaults")
+                                .on_click(move |_, window, cx| {
+                                    form_for_reset.update(cx, |f, cx| f.reset_defaults(window, cx));
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("phases-config-cancel")
+                                        .label("Cancel")
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("phases-config-apply")
                                         .primary()
                                         .label("Apply")
                                         .on_click(move |_, window, cx| {
@@ -1371,7 +1692,125 @@ impl Emberwake {
                 self.samples
                     .push(RoastSample::from_snapshot(roast_elapsed_secs, &snapshot));
                 self.latest = Some(snapshot);
+                self.detect_auto_events();
             }
+        }
+    }
+
+    /// Evaluates configured automatic `Charge`, `Dry End`, and `Drop` event detectors
+    /// whenever a new `RoastSample` with a valid Bean Temperature (`bt`) is recorded.
+    fn detect_auto_events(&mut self) {
+        if !self.phases_config.auto_charge
+            && !self.phases_config.auto_dry_end
+            && !self.phases_config.auto_drop
+        {
+            return;
+        }
+
+        let Some((curr_idx, curr_time_secs, curr_bt)) =
+            self.samples.iter().enumerate().next_back().and_then(|(idx, s)| {
+                let bt = s.bt.filter(|v| v.is_finite())?;
+                s.elapsed_secs.is_finite().then_some((idx, s.elapsed_secs, bt))
+            })
+        else {
+            return;
+        };
+
+        let Some((prev_idx, mut prev_time_secs, prev_bt)) = self.samples[..curr_idx]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, s)| {
+                let bt = s.bt.filter(|v| v.is_finite())?;
+                s.elapsed_secs.is_finite().then_some((idx, s.elapsed_secs, bt))
+            })
+        else {
+            return;
+        };
+
+        let mut curr_time_secs = curr_time_secs;
+        let dt_secs = curr_time_secs - prev_time_secs;
+        let is_sudden_bt_drop = dt_secs > 0.0
+            && dt_secs <= MAX_SUDDEN_DROP_WINDOW_SECS
+            && (prev_bt - curr_bt) >= SUDDEN_BT_DROP_THRESHOLD_C;
+
+        // 1. Automatic 'Charge' detection when Bean Temperature drops suddenly.
+        if self.phases_config.auto_charge
+            && !self.has_event_named(RoastEventPreset::Charge.label())
+            && is_sudden_bt_drop
+        {
+            let charge_delta = prev_time_secs;
+            self.rebase_roast_time(charge_delta);
+            self.events.push(RoastEvent::new(
+                RoastEventPreset::Charge.label(),
+                0.0,
+                prev_bt,
+            ));
+            self.events
+                .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+            println!(
+                "Roast event auto-detected: {} @ {} ({:.1} °C)",
+                RoastEventPreset::Charge.label(),
+                format_roast_time(0.0),
+                prev_bt
+            );
+            prev_time_secs = self.samples[prev_idx].elapsed_secs;
+            curr_time_secs = self.samples[curr_idx].elapsed_secs;
+        }
+
+        // 2. Automatic 'Dry End' detection when rising Bean Temperature reaches target (°C).
+        if self.phases_config.auto_dry_end
+            && !self.has_event_named(RoastEventPreset::DryEnd.label())
+        {
+            let target_c = self.phases_config.dry_end_temp_c;
+            let post_charge_ready =
+                match find_preset_event(&self.events, RoastEventPreset::Charge) {
+                    Some(charge_ev) => prev_time_secs >= charge_ev.time_secs,
+                    None => !self.phases_config.auto_charge,
+                };
+            if post_charge_ready && prev_bt < target_c && curr_bt >= target_c {
+                self.events.push(RoastEvent::new(
+                    RoastEventPreset::DryEnd.label(),
+                    curr_time_secs,
+                    curr_bt,
+                ));
+                self.events
+                    .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                println!(
+                    "Roast event auto-detected: {} @ {} ({:.1} °C)",
+                    RoastEventPreset::DryEnd.label(),
+                    format_roast_time(curr_time_secs),
+                    curr_bt
+                );
+            }
+        }
+
+        // 3. Automatic 'Drop' detection when Bean Temperature drops suddenly (only after '1st Crack').
+        if self.phases_config.auto_drop
+            && !self.has_event_named(RoastEventPreset::Drop.label())
+            && is_sudden_bt_drop
+            && let Some(first_crack) =
+                find_preset_event(&self.events, RoastEventPreset::FirstCrack)
+            && curr_time_secs > first_crack.time_secs
+        {
+            let (drop_time_secs, drop_temp_c) = if prev_time_secs >= first_crack.time_secs {
+                (prev_time_secs, prev_bt)
+            } else {
+                (first_crack.time_secs, first_crack.temperature_c)
+            };
+            self.events.push(RoastEvent::new(
+                RoastEventPreset::Drop.label(),
+                drop_time_secs,
+                drop_temp_c,
+            ));
+            self.events
+                .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+            println!(
+                "Roast event auto-detected: {} @ {} ({:.1} °C)",
+                RoastEventPreset::Drop.label(),
+                format_roast_time(drop_time_secs),
+                drop_temp_c
+            );
         }
     }
 
@@ -2063,6 +2502,7 @@ impl Render for Emberwake {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_open_axis_config))
             .on_action(cx.listener(Self::on_open_edit_events))
+            .on_action(cx.listener(Self::on_open_phases_config))
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -2117,9 +2557,12 @@ mod tests {
     use super::{
         AXIS_CONFIG_DIALOG_TITLE, AXIS_CONFIG_MENU_ITEM_LABEL, AppState, CONFIG_MENU_LABEL,
         EDIT_EVENTS_DIALOG_TITLE, EDIT_EVENTS_MENU_ITEM_LABEL, Emberwake,
-        format_channel_subtitle, format_temperature,
+        PHASES_CONFIG_DIALOG_TITLE, PHASES_CONFIG_MENU_ITEM_LABEL, format_channel_subtitle,
+        format_temperature,
     };
-    use crate::chart::{ChartAxisConfig, RoastEvent, RoastEventPreset, RoastPhase, RoastSample};
+    use crate::chart::{
+        ChartAxisConfig, PhasesConfig, RoastEvent, RoastEventPreset, RoastPhase, RoastSample,
+    };
     use crate::kapok::{KapokChannel, KapokSnapshot, POLL_INTERVAL, TemperatureSource};
     use gpui_kit::base::Root;
     use gpui_kit::component::WindowExt as _;
@@ -4224,5 +4667,365 @@ mod tests {
             assert_eq!(dry_end.time_secs, 9.0);
             assert_eq!(latest_curve_secs, 9.0);
         });
+    }
+
+    #[gpui_kit::test]
+    fn phases_menu_dialog_configures_auto_charge_dry_end_and_drop_detection(
+        cx: &mut TestAppContext,
+    ) {
+        let scripted = ScriptedSource {
+            snapshots: VecDeque::from([
+                // Connected poll (On)
+                KapokSnapshot {
+                    et: Ok(160.0),
+                    bt: Ok(148.0),
+                    inlet: Ok(210.0),
+                    port_error: None,
+                },
+                // Recording sample #1 (raw 00:00 -> preheat below 155 °C, will rebase to -00:06)
+                KapokSnapshot {
+                    et: Ok(165.0),
+                    bt: Ok(152.0),
+                    inlet: Ok(215.0),
+                    port_error: None,
+                },
+                // Recording sample #2 (raw 00:03 -> preheat crosses 155 °C BEFORE Charge; will rebase to -00:03)
+                KapokSnapshot {
+                    et: Ok(175.0),
+                    bt: Ok(158.0),
+                    inlet: Ok(225.0),
+                    port_error: None,
+                },
+                // Recording sample #3 (raw 00:06 -> preheat peak 195.0 °C right before Charge; will rebase to 00:00)
+                KapokSnapshot {
+                    et: Ok(205.0),
+                    bt: Ok(195.0),
+                    inlet: Ok(245.0),
+                    port_error: None,
+                },
+                // Recording sample #4 (raw 00:09 -> BT plunges to 165.0 °C -> triggers auto-Charge @ 195.0 °C, NOT auto-Drop!)
+                KapokSnapshot {
+                    et: Ok(185.0),
+                    bt: Ok(165.0),
+                    inlet: Ok(248.0),
+                    port_error: None,
+                },
+                // Recording sample #5 (rebased 00:06 -> BT falls through 155 °C to 140.0 °C -> must NOT trigger Dry End)
+                KapokSnapshot {
+                    et: Ok(170.0),
+                    bt: Ok(140.0),
+                    inlet: Ok(250.0),
+                    port_error: None,
+                },
+                // Recording sample #6 (rebased 00:09 -> Turning point 105.0 °C)
+                KapokSnapshot {
+                    et: Ok(162.0),
+                    bt: Ok(105.0),
+                    inlet: Ok(252.0),
+                    port_error: None,
+                },
+                // Recording sample #7 (rebased 00:12 -> BT rises to 151.0 °C, above default 150 but below custom 155 °C)
+                KapokSnapshot {
+                    et: Ok(182.0),
+                    bt: Ok(151.0),
+                    inlet: Ok(258.0),
+                    port_error: None,
+                },
+                // Recording sample #8 (rebased 00:15 -> BT reaches 156.2 °C >= 155 °C -> triggers auto-Dry End!)
+                KapokSnapshot {
+                    et: Ok(188.0),
+                    bt: Ok(156.2),
+                    inlet: Ok(262.0),
+                    port_error: None,
+                },
+                // Recording sample #9 (rebased 00:18 -> BT = 196.4 °C -> user marks 1st Crack)
+                KapokSnapshot {
+                    et: Ok(216.0),
+                    bt: Ok(196.4),
+                    inlet: Ok(270.0),
+                    port_error: None,
+                },
+                // Recording sample #10 (rebased 00:21 -> BT = 208.0 °C peak before discharge)
+                KapokSnapshot {
+                    et: Ok(225.0),
+                    bt: Ok(208.0),
+                    inlet: Ok(274.0),
+                    port_error: None,
+                },
+                // Recording sample #11 (rebased 00:24 -> BT drops suddenly to 170.0 °C after 1st Crack -> triggers auto-Drop @ 00:21, 208.0 °C!)
+                KapokSnapshot {
+                    et: Ok(190.0),
+                    bt: Ok(170.0),
+                    inlet: Ok(215.0),
+                    port_error: None,
+                },
+                // Recording sample #12 (rebased 00:27 -> cooldown continues 135.0 °C -> Drop must not re-trigger)
+                KapokSnapshot {
+                    et: Ok(160.0),
+                    bt: Ok(135.0),
+                    inlet: Ok(185.0),
+                    port_error: None,
+                },
+            ]),
+            reads: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let (handle, view) = mount_test_window(cx, size(px(1080.), px(720.)), Box::new(scripted));
+
+        // 1. Default PhasesConfig has all 3 auto-detectors enabled and target Dry End = 150.0 °C.
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.phases_config,
+                PhasesConfig {
+                    auto_charge: true,
+                    auto_dry_end: true,
+                    dry_end_temp_c: 150.0,
+                    auto_drop: true,
+                }
+            );
+        });
+
+        // 2. Open Config -> Phases... menu item and verify the 3 checkboxes are checked by default.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.within("menu-bar").click("menu", cx);
+            let phases_item = window.find_by_label(PHASES_CONFIG_MENU_ITEM_LABEL);
+            assert!(phases_item.visible());
+            assert_eq!(phases_item.role(), Some(Role::MenuItem));
+            window.click(2usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            let dialog = window.find_by_label(PHASES_CONFIG_DIALOG_TITLE);
+            assert_eq!(dialog.role(), Some(Role::Dialog));
+            assert!(window.find("phases-config-panel").visible());
+
+            let charge_cb = window.find("phases-auto-charge-checkbox");
+            let dry_end_cb = window.find("phases-auto-dry-end-checkbox");
+            let drop_cb = window.find("phases-auto-drop-checkbox");
+            assert_eq!(charge_cb.role(), Some(Role::CheckBox));
+            assert_eq!(dry_end_cb.role(), Some(Role::CheckBox));
+            assert_eq!(drop_cb.role(), Some(Role::CheckBox));
+            assert_eq!(charge_cb.checked(), Some(true));
+            assert_eq!(dry_end_cb.checked(), Some(true));
+            assert_eq!(drop_cb.checked(), Some(true));
+            assert_eq!(
+                window.within("dry-end-temp-field").find("input-state").value(),
+                Some("150")
+            );
+
+            // Invalid temperature reports an error and keeps dialog open.
+            replace_field_text(window, "dry-end-temp-field", "-10", cx);
+            window.click("phases-config-apply", cx);
+            assert!(window.has_active_dialog(cx));
+            assert!(window.find("phases-config-error").visible());
+
+            // Customize target Dry End temperature to 155 °C and verify checkboxes toggle cleanly.
+            replace_field_text(window, "dry-end-temp-field", "154", cx);
+            assert!(window.try_find("phases-config-error").is_none());
+            window.within("dry-end-temp-field").click("increment", cx);
+            assert_eq!(
+                window.within("dry-end-temp-field").find("input-state").value(),
+                Some("155")
+            );
+
+            window.click("phases-auto-charge-checkbox", cx);
+            assert_eq!(
+                window.find("phases-auto-charge-checkbox").checked(),
+                Some(false)
+            );
+            window.click("phases-auto-charge-checkbox", cx);
+            assert_eq!(
+                window.find("phases-auto-charge-checkbox").checked(),
+                Some(true)
+            );
+
+            window.click("phases-config-apply", cx);
+            assert!(!window.has_active_dialog(cx));
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.phases_config,
+                PhasesConfig {
+                    auto_charge: true,
+                    auto_dry_end: true,
+                    dry_end_temp_c: 155.0,
+                    auto_drop: true,
+                }
+            );
+        });
+
+        // 3. Re-open Phases..., uncheck a box, verify Reset Defaults restores all 3 checked + 150 °C,
+        //    then Cancel preserves the saved 155 °C config.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.within("menu-bar").click("menu", cx);
+            window.click(2usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("phases-auto-charge-checkbox").checked(), Some(true));
+            assert_eq!(
+                window.within("dry-end-temp-field").find("input-state").value(),
+                Some("155")
+            );
+            window.click("phases-auto-drop-checkbox", cx);
+            assert_eq!(
+                window.find("phases-auto-drop-checkbox").checked(),
+                Some(false)
+            );
+            window.click("phases-config-reset", cx);
+            assert_eq!(
+                window.find("phases-auto-charge-checkbox").checked(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("phases-auto-dry-end-checkbox").checked(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("phases-auto-drop-checkbox").checked(),
+                Some(true)
+            );
+            assert_eq!(
+                window.within("dry-end-temp-field").find("input-state").value(),
+                Some("150")
+            );
+            window.click("phases-config-cancel", cx);
+            assert!(!window.has_active_dialog(cx));
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            assert!(app.phases_config.auto_charge);
+            assert!(app.phases_config.auto_dry_end);
+            assert_eq!(app.phases_config.dry_end_temp_c, 155.0);
+            assert!(app.phases_config.auto_drop);
+        });
+
+        // 4. Connect and start recording.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("on-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("start-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Advance through preheat samples #2 (00:03, 158 °C) and #3 (00:06, 195 °C):
+        // Crossing 155 °C during preheat before Charge must NOT auto-generate Dry End.
+        cx.executor().advance_clock(POLL_INTERVAL * 2);
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.events.is_empty());
+        });
+
+        // 5. Advance 3s -> sample #4 (BT drops suddenly 195.0 -> 165.0 °C):
+        //    - Auto-generates 'Charge' at (00:00, 195.0 °C) and rebases pre-charge samples to [-6.0, -3.0]
+        //    - Must NOT auto-generate 'Drop' because '1st Crack' has not been generated yet!
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.events, vec![RoastEvent::new("Charge", 0.0, 195.0)]);
+            let times: Vec<f64> = app.samples.iter().map(|s| s.elapsed_secs).collect();
+            assert_eq!(times, vec![-6.0, -3.0, 0.0, 3.0]);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("roast-time-value").value(), Some("00:03"));
+            assert_eq!(window.find("phase-time-dry").value(), Some("00:03"));
+            assert_eq!(window.find("phase-temp-dry").value(), Some("-30.0 °C"));
+        })
+        .unwrap();
+
+        // 6. Advance through sample #5 (140 °C), #6 (105 °C), and #7 (151.0 °C < 155.0 °C):
+        //    Dry End still NOT generated at 151.0 °C because custom target is 155 °C.
+        cx.executor().advance_clock(POLL_INTERVAL * 3);
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.events, vec![RoastEvent::new("Charge", 0.0, 195.0)]);
+        });
+
+        // 7. Advance 3s -> sample #8 (rebased 00:15, BT = 156.2 °C >= 155.0 °C):
+        //    Auto-generates 'Dry End' at (00:15, 156.2 °C)!
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.events,
+                vec![
+                    RoastEvent::new("Charge", 0.0, 195.0),
+                    RoastEvent::new("Dry End", 15.0, 156.2),
+                ]
+            );
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("phase-time-dry").value(), Some("00:15"));
+            assert_eq!(window.find("phase-temp-dry").value(), Some("-38.8 °C"));
+            assert_eq!(window.find("phase-time-maillard").value(), Some("00:00"));
+        })
+        .unwrap();
+
+        // 8. Advance 3s -> sample #9 (rebased 00:18, BT = 196.4 °C), mark '1st Crack',
+        //    then advance through sample #10 (00:21, 208.0 °C), sample #11 (00:24, sudden drop to 170.0 °C),
+        //    and sample #12 (00:27, cooldown 135.0 °C).
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("event-btn-1st-crack", cx);
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(POLL_INTERVAL * 3);
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.events,
+                vec![
+                    RoastEvent::new("Charge", 0.0, 195.0),
+                    RoastEvent::new("Dry End", 15.0, 156.2),
+                    RoastEvent::new("1st Crack", 18.0, 196.4),
+                    RoastEvent::new("Drop", 21.0, 208.0),
+                ]
+            );
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("roast-chart-events-summary").value(),
+                Some("4 events")
+            );
+            // Total roast [Charge 00:00 .. Drop 00:21] = 21s:
+            // Dry = 15s (71.4%, -38.8 °C), Maillard = 3s (14.3%, +40.2 °C), Develop = 3s (14.3%, +11.6 °C)
+            assert_eq!(window.find("phase-time-dry").value(), Some("00:15"));
+            assert_eq!(window.find("phase-pct-dry").value(), Some("71.4%"));
+            assert_eq!(window.find("phase-temp-dry").value(), Some("-38.8 °C"));
+            assert_eq!(window.find("phase-time-maillard").value(), Some("00:03"));
+            assert_eq!(window.find("phase-pct-maillard").value(), Some("14.3%"));
+            assert_eq!(window.find("phase-temp-maillard").value(), Some("+40.2 °C"));
+            assert_eq!(window.find("phase-time-develop").value(), Some("00:03"));
+            assert_eq!(window.find("phase-pct-develop").value(), Some("14.3%"));
+            assert_eq!(window.find("phase-temp-develop").value(), Some("+11.6 °C"));
+        })
+        .unwrap();
     }
 }
