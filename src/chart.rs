@@ -18,6 +18,8 @@ pub(crate) const DEFAULT_X_MIN_MINS: f64 = -1.0;
 pub(crate) const DEFAULT_X_MAX_MINS: f64 = 15.0;
 pub(crate) const DEFAULT_Y_MIN_C: f64 = 0.0;
 pub(crate) const DEFAULT_Y_MAX_C: f64 = 380.0;
+pub(crate) const DEFAULT_ROR_MIN_C_PER_MIN: f64 = -20.0;
+pub(crate) const DEFAULT_ROR_MAX_C_PER_MIN: f64 = 50.0;
 
 /// Default target Bean Temperature (°C) for automatic `Dry End` detection.
 pub(crate) const DEFAULT_DRY_END_TARGET_C: f64 = 150.0;
@@ -29,16 +31,29 @@ pub(crate) const SUDDEN_BT_DROP_THRESHOLD_C: f64 = 3.0;
 /// Maximum time span (seconds) between consecutive valid BT samples to qualify as a sudden drop.
 pub(crate) const MAX_SUDDEN_DROP_WINDOW_SECS: f64 = 7.5;
 
+/// Canonical roast event name auto-generated when post-Charge Bean Temperature stops declining and starts rising.
+pub(crate) const TURNING_POINT_EVENT_NAME: &str = "Turning Point";
+
 const SECS_PER_MIN: f64 = 60.0;
 const MIN_X_SPAN_SECS: f64 = 1.0;
 const MIN_Y_SPAN_C: f64 = 0.1;
 
 const MIN_Y_AXIS_GUTTER: f32 = 36.0;
+const MIN_ROR_AXIS_GUTTER: f32 = 32.0;
 const PLOT_TOP_PAD: f32 = 10.0;
-const PLOT_RIGHT_PAD: f32 = 16.0;
 const HOVER_DOT_SIZE: Pixels = px(8.0);
 const HOVER_HALO_SIZE: Pixels = px(18.0);
 const EVENT_DOT_SIZE: f32 = 8.0;
+
+/// Returns the accent color used for the Bean Temperature Rate of Rise (RoR) curve, axis, and readout.
+pub(crate) fn ror_accent(cx: &App) -> Hsla {
+    cx.theme().magenta
+}
+
+/// Returns the secondary right Y-axis domain (`°C/min`) used for the Bean Temperature RoR curve.
+pub(crate) const fn ror_y_domain() -> (f64, f64) {
+    (DEFAULT_ROR_MIN_C_PER_MIN, DEFAULT_ROR_MAX_C_PER_MIN)
+}
 
 /// Returns the accent color used for roast milestone event markers and labels on the chart.
 pub(crate) fn event_accent(cx: &App) -> Hsla {
@@ -159,6 +174,17 @@ pub(crate) fn find_preset_event(
                 && ev.time_secs.is_finite()
                 && ev.temperature_c.is_finite()
         })
+}
+
+/// Finds a marked `'Turning Point'` roasting event (case-insensitive, trimmed).
+pub(crate) fn find_turning_point_event(events: &[RoastEvent]) -> Option<&RoastEvent> {
+    events.iter().find(|ev| {
+        ev.name
+            .trim()
+            .eq_ignore_ascii_case(TURNING_POINT_EVENT_NAME)
+            && ev.time_secs.is_finite()
+            && ev.temperature_c.is_finite()
+    })
 }
 
 /// Computes `[Dry, Maillard, Develop]` phase metrics from marked events, falling back to
@@ -361,6 +387,52 @@ impl RoastEvent {
         )
         .into()
     }
+}
+
+/// Scans post-`Charge` Bean Temperature samples and returns `(time_secs, min_bt_c)` once Bean
+/// Temperature has declined after `charge_event` and then stopped declining and started rising.
+pub(crate) fn detect_turning_point(
+    samples: &[RoastSample],
+    charge_event: &RoastEvent,
+) -> Option<(f64, f64)> {
+    if !charge_event.time_secs.is_finite() || !charge_event.temperature_c.is_finite() {
+        return None;
+    }
+
+    let mut ref_bt = charge_event.temperature_c;
+    let mut has_declined = false;
+    let mut min_point: Option<(f64, f64)> = None;
+
+    for sample in samples {
+        if !sample.elapsed_secs.is_finite() || sample.elapsed_secs < charge_event.time_secs {
+            continue;
+        }
+        let Some(bt) = sample.bt.filter(|v| v.is_finite()) else {
+            continue;
+        };
+
+        if (sample.elapsed_secs - charge_event.time_secs).abs() < 1e-9 {
+            ref_bt = bt;
+            continue;
+        }
+
+        if !has_declined {
+            if bt < ref_bt {
+                has_declined = true;
+                min_point = Some((sample.elapsed_secs, bt));
+            } else {
+                ref_bt = bt;
+            }
+        } else if let Some((min_secs, min_bt)) = min_point {
+            if bt < min_bt {
+                min_point = Some((sample.elapsed_secs, bt));
+            } else if bt > min_bt {
+                return Some((min_secs, min_bt));
+            }
+        }
+    }
+
+    None
 }
 
 /// User-configurable X-axis (roast time in minutes) and Y-axis (temperature in °C) ranges.
@@ -674,6 +746,84 @@ pub(crate) fn format_temp_tick(temp_c: f64) -> SharedString {
     }
 }
 
+/// Formats a Rate of Rise (`°C/min`) tick on the secondary right Y-axis.
+pub(crate) fn format_ror_tick(ror_c_per_min: f64) -> SharedString {
+    let normalized = if ror_c_per_min.abs() < 1e-9 {
+        0.0
+    } else {
+        ror_c_per_min
+    };
+    if (normalized - normalized.round()).abs() < 1e-6 {
+        format!("{normalized:.0}").into()
+    } else if ((normalized * 10.0) - (normalized * 10.0).round()).abs() < 1e-6 {
+        format!("{normalized:.1}").into()
+    } else {
+        format!("{normalized:.2}").into()
+    }
+}
+
+/// Formats a Bean Temperature Rate of Rise (`°C/min`) value for live display and tooltips.
+pub(crate) fn format_ror(ror_c_per_min: Option<f64>) -> String {
+    match ror_c_per_min {
+        Some(ror) if ror.is_finite() => {
+            let rounded = (ror * 10.0).round() / 10.0;
+            let normalized = if rounded.abs() < 1e-9 { 0.0 } else { rounded };
+            format!("{normalized:.1} °C/min")
+        }
+        _ => "--.- °C/min".to_string(),
+    }
+}
+
+/// Computes Bean Temperature Rate of Rise (`°C/min`) between two consecutive finite BT readings
+/// separated by `dt_secs > 0.0`.
+pub(crate) fn compute_bt_ror_c_per_min(
+    prev_bt_c: f64,
+    curr_bt_c: f64,
+    dt_secs: f64,
+) -> Option<f64> {
+    if !prev_bt_c.is_finite()
+        || !curr_bt_c.is_finite()
+        || !dt_secs.is_finite()
+        || dt_secs <= 0.0
+    {
+        return None;
+    }
+    let rate = ((curr_bt_c - prev_bt_c) / dt_secs) * SECS_PER_MIN;
+    rate.is_finite()
+        .then_some(if rate.abs() < 1e-9 { 0.0 } else { rate })
+}
+
+/// Computes the Bean Temperature Rate of Rise (`°C/min`) at `samples[index]` using the immediately
+/// preceding sample `samples[index - 1]`. Returns `None` at index `0` or across BT sensor dropouts.
+pub(crate) fn sample_bt_ror_at(samples: &[RoastSample], index: usize) -> Option<f64> {
+    if index == 0 || index >= samples.len() {
+        return None;
+    }
+    let prev = &samples[index - 1];
+    let curr = &samples[index];
+    if !prev.elapsed_secs.is_finite() || !curr.elapsed_secs.is_finite() {
+        return None;
+    }
+    compute_bt_ror_c_per_min(prev.bt?, curr.bt?, curr.elapsed_secs - prev.elapsed_secs)
+}
+
+/// Computes per-sample Bean Temperature Rate of Rise (`°C/min`) aligned 1:1 with `samples`.
+#[cfg(test)]
+pub(crate) fn sample_bt_ror_values(samples: &[RoastSample]) -> Vec<Option<f64>> {
+    (0..samples.len())
+        .map(|ix| sample_bt_ror_at(samples, ix))
+        .collect()
+}
+
+/// Returns the Bean Temperature Rate of Rise (`°C/min`) at the most recent recorded sample,
+/// or `None` when fewer than 2 contiguous valid BT samples exist at the tail.
+pub(crate) fn latest_bt_ror(samples: &[RoastSample]) -> Option<f64> {
+    samples
+        .len()
+        .checked_sub(1)
+        .and_then(|last_ix| sample_bt_ror_at(samples, last_ix))
+}
+
 /// Clean round X-axis tick values (in seconds) across `x_min_secs..=x_max_secs`.
 pub(crate) fn time_axis_ticks(x_min_secs: f64, x_max_secs: f64) -> Vec<f64> {
     if !x_min_secs.is_finite() || !x_max_secs.is_finite() || x_max_secs <= x_min_secs {
@@ -740,6 +890,14 @@ pub(crate) fn temp_axis_ticks(y_min: f64, y_max: f64) -> Vec<f64> {
     }
 }
 
+/// Clean round secondary right Y-axis RoR tick values (`°C/min`) from `ror_min` to `ror_max`.
+pub(crate) fn ror_axis_ticks(ror_min: f64, ror_max: f64) -> Vec<f64> {
+    if !ror_min.is_finite() || !ror_max.is_finite() || ror_max <= ror_min {
+        return vec![-20.0, -10.0, 0.0, 10.0, 20.0, 30.0, 40.0, 50.0];
+    }
+    temp_axis_ticks(ror_min, ror_max)
+}
+
 /// Splits a channel's valid readings into contiguous `(elapsed_secs, temp_c)` segments
 /// so sensor dropouts leave an honest gap instead of interpolating across missing data.
 pub(crate) fn channel_segments(
@@ -767,6 +925,191 @@ pub(crate) fn channel_segments(
     segments
 }
 
+/// Splits Bean Temperature Rate of Rise (`°C/min`) points into contiguous `(elapsed_secs, ror)`
+/// segments so BT sensor dropouts leave an honest gap instead of interpolating across missing data.
+#[cfg(test)]
+pub(crate) fn bt_ror_segments(samples: &[RoastSample]) -> Vec<Vec<(f64, f64)>> {
+    let mut segments: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut current: Vec<(f64, f64)> = Vec::new();
+
+    for (ix, sample) in samples.iter().enumerate() {
+        if let Some(ror) = sample_bt_ror_at(samples, ix) {
+            current.push((sample.elapsed_secs, ror));
+        } else if !current.is_empty() {
+            segments.push(std::mem::take(&mut current));
+        }
+    }
+
+    if !current.is_empty() {
+        segments.push(current);
+    }
+
+    segments
+}
+
+/// Computes a causally smoothed `(elapsed_secs, ror_c_per_min)` curve segment from contiguous
+/// post-`Turning Point` Bean Temperature readings `(elapsed_secs, bt_c)`:
+/// 1. Causal half-Gaussian weighted least-squares (WLS) linear regression of `BT(t)` over past
+///    post-TP samples only (`0 <= t_i - t_j <= 54s`, `sigma = 18s`), avoiding noisy 3-second
+///    2-point differentiation and fading older samples smoothly out of the back of the window.
+/// 2. Causal time-aware Exponential Moving Average (`tau = 12s`) over the WLS slopes.
+///
+/// Because every output point at `t_i` depends strictly on samples at `t_j <= t_i`, previously
+/// plotted points never jump or shift retroactively when new live samples arrive, and fresh
+/// probe fluctuations at the latest sample are heavily damped.
+fn causal_smooth_post_tp_bt_segment(
+    post_tp_bt: &[(f64, f64)],
+    tp_time_secs: f64,
+) -> Vec<(f64, f64)> {
+    const ROR_CAUSAL_OLS_SIGMA_SECS: f64 = 18.0;
+    const ROR_CAUSAL_OLS_WINDOW_SECS: f64 = 54.0;
+    const ROR_CAUSAL_EMA_TAU_SECS: f64 = 12.0;
+
+    if post_tp_bt.len() < 2 {
+        return Vec::new();
+    }
+
+    let inv_two_sigma_sq = 0.5 / (ROR_CAUSAL_OLS_SIGMA_SECS * ROR_CAUSAL_OLS_SIGMA_SECS);
+    let mut plotted = Vec::with_capacity(post_tp_bt.len().saturating_sub(1));
+    let mut ema_state: Option<(f64, f64)> = None;
+
+    for ix in 1..post_tp_bt.len() {
+        let (target_secs, _) = post_tp_bt[ix];
+        if target_secs <= tp_time_secs {
+            continue;
+        }
+
+        let mut s0 = 0.0;
+        let mut s1 = 0.0;
+        let mut s2 = 0.0;
+        let mut y0 = 0.0;
+        let mut y1 = 0.0;
+
+        for j in (0..=ix).rev() {
+            let (past_secs, past_bt) = post_tp_bt[j];
+            let age_secs = target_secs - past_secs;
+            if !age_secs.is_finite() || age_secs < 0.0 {
+                continue;
+            }
+            if age_secs > ROR_CAUSAL_OLS_WINDOW_SECS {
+                break;
+            }
+            let dt = -age_secs;
+            let w = (-age_secs * age_secs * inv_two_sigma_sq).exp();
+            s0 += w;
+            s1 += w * dt;
+            s2 += w * dt * dt;
+            y0 += w * past_bt;
+            y1 += w * dt * past_bt;
+        }
+
+        if s0 <= 0.0 {
+            continue;
+        }
+        let mean_dt = s1 / s0;
+        let mean_bt = y0 / s0;
+        let var_dt = s2 - s1 * mean_dt;
+        if !var_dt.is_finite() || var_dt <= 1e-12 {
+            continue;
+        }
+        let cov_dt_bt = y1 - mean_bt * s1;
+        let ols_ror = (cov_dt_bt / var_dt) * SECS_PER_MIN;
+        if !ols_ror.is_finite() {
+            continue;
+        }
+
+        let smoothed = match ema_state {
+            None => {
+                ema_state = Some((target_secs, ols_ror));
+                ols_ror
+            }
+            Some((prev_secs, prev_ema)) => {
+                let step_secs = (target_secs - prev_secs).max(0.0);
+                let alpha = if step_secs > 0.0 {
+                    (1.0 - (-step_secs / ROR_CAUSAL_EMA_TAU_SECS).exp()).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let next_ema = prev_ema + alpha * (ols_ror - prev_ema);
+                ema_state = Some((target_secs, next_ema));
+                next_ema
+            }
+        };
+
+        let normalized = if smoothed.abs() < 1e-9 { 0.0 } else { smoothed };
+        plotted.push((target_secs, normalized));
+    }
+
+    plotted
+}
+
+/// Returns the causally smoothed Bean Temperature RoR (`°C/min`) segments to draw on the chart:
+/// empty until a `'Turning Point'` event exists, and restricted strictly to samples after
+/// `'Turning Point'` (`elapsed_secs > tp.time_secs`) using only post-TP Bean Temperature history.
+pub(crate) fn chart_bt_ror_segments(
+    samples: &[RoastSample],
+    events: &[RoastEvent],
+) -> Vec<Vec<(f64, f64)>> {
+    let Some(tp) = find_turning_point_event(events) else {
+        return Vec::new();
+    };
+    let tp_time_secs = tp.time_secs;
+    let tp_temp_c = tp.temperature_c;
+
+    channel_segments(samples, KapokChannel::Bt)
+        .into_iter()
+        .filter_map(|bt_seg| {
+            let started_at_or_before_tp = bt_seg
+                .first()
+                .is_some_and(|&(secs, _)| secs <= tp_time_secs + 1e-9);
+
+            let mut post_tp_bt: Vec<(f64, f64)> = Vec::new();
+            for (secs, bt) in bt_seg {
+                if secs < tp_time_secs - 1e-9 {
+                    continue;
+                }
+                if post_tp_bt
+                    .last()
+                    .is_none_or(|&(prev_secs, _)| secs > prev_secs)
+                {
+                    post_tp_bt.push((secs, bt));
+                }
+            }
+
+            if started_at_or_before_tp
+                && let Some(&(first_secs, _)) = post_tp_bt.first()
+                && first_secs > tp_time_secs + 1e-9
+            {
+                post_tp_bt.insert(0, (tp_time_secs, tp_temp_c));
+            }
+
+            let smoothed = causal_smooth_post_tp_bt_segment(&post_tp_bt, tp_time_secs);
+            (!smoothed.is_empty()).then_some(smoothed)
+        })
+        .collect()
+}
+
+/// Returns the plotted (post-`'Turning Point'`, smoothed) Bean Temperature RoR (`°C/min`)
+/// at `samples[index]`, or `None` when no RoR curve is drawn at that sample.
+pub(crate) fn chart_bt_ror_at(
+    samples: &[RoastSample],
+    events: &[RoastEvent],
+    index: usize,
+) -> Option<f64> {
+    let sample = samples.get(index)?;
+    if !sample.elapsed_secs.is_finite() {
+        return None;
+    }
+    let tp = find_turning_point_event(events)?;
+    if sample.elapsed_secs <= tp.time_secs {
+        return None;
+    }
+    chart_bt_ror_segments(samples, events)
+        .into_iter()
+        .flatten()
+        .find_map(|(secs, ror)| ((secs - sample.elapsed_secs).abs() < 1e-9).then_some(ror))
+}
+
 #[derive(Clone)]
 struct PlotGeometry {
     plot_left: f32,
@@ -777,18 +1120,26 @@ struct PlotGeometry {
     x_max: f64,
     y_min: f64,
     y_max: f64,
+    ror_min: f64,
+    ror_max: f64,
     x_scale: ScaleLinear<f64>,
     y_scale: ScaleLinear<f64>,
+    ror_scale: ScaleLinear<f64>,
 }
 
 impl PlotGeometry {
-    fn compute(bounds: Bounds<Pixels>, y_gutter: f32, axis_config: ChartAxisConfig) -> Option<Self> {
+    fn compute(
+        bounds: Bounds<Pixels>,
+        y_gutter: f32,
+        ror_gutter: f32,
+        axis_config: ChartAxisConfig,
+    ) -> Option<Self> {
         let total_w = bounds.size.width.as_f32();
         let total_h = bounds.size.height.as_f32();
         let x_gutter = axis_gutter(px(TEXT_SIZE)) + 2.0;
 
         let plot_left = y_gutter.max(MIN_Y_AXIS_GUTTER);
-        let plot_right = total_w - PLOT_RIGHT_PAD;
+        let plot_right = total_w - ror_gutter.max(MIN_ROR_AXIS_GUTTER);
         let plot_top = PLOT_TOP_PAD;
         let plot_bottom = total_h - x_gutter;
 
@@ -798,9 +1149,11 @@ impl PlotGeometry {
 
         let (x_min, x_max) = axis_config.x_domain_secs();
         let (y_min, y_max) = axis_config.y_domain_c();
+        let (ror_min, ror_max) = ror_y_domain();
 
         let x_scale = ScaleLinear::new([x_min, x_max], [plot_left, plot_right]);
         let y_scale = ScaleLinear::new([y_min, y_max], [plot_bottom, plot_top]);
+        let ror_scale = ScaleLinear::new([ror_min, ror_max], [plot_bottom, plot_top]);
 
         Some(Self {
             plot_left,
@@ -811,8 +1164,11 @@ impl PlotGeometry {
             x_max,
             y_min,
             y_max,
+            ror_min,
+            ror_max,
             x_scale,
             y_scale,
+            ror_scale,
         })
     }
 
@@ -832,13 +1188,15 @@ impl PlotGeometry {
     }
 }
 
-/// Interactive multi-series GPUI plot rendering ET, BT, and Inlet temperatures vs. roast time,
+/// Interactive multi-series GPUI plot rendering ET, BT, and Inlet temperatures vs. roast time
+/// on the left Y-axis, Bean Temperature Rate of Rise (RoR) on a secondary right Y-axis,
 /// plus marked roasting milestone events `(name, time, temperature)`.
 pub(crate) struct RoastProfilePlot {
     samples: Vec<RoastSample>,
     events: Vec<RoastEvent>,
     axis_config: ChartAxisConfig,
     y_label_gutter: f32,
+    ror_label_gutter: f32,
 }
 
 impl RoastProfilePlot {
@@ -852,6 +1210,7 @@ impl RoastProfilePlot {
             events,
             axis_config,
             y_label_gutter: MIN_Y_AXIS_GUTTER,
+            ror_label_gutter: MIN_ROR_AXIS_GUTTER,
         }
     }
 }
@@ -881,18 +1240,29 @@ impl Plot for RoastProfilePlot {
             .map(format_temp_tick)
             .map(|label| measure_text_width(&label, px(TEXT_SIZE), window) + TEXT_GAP * 4.0)
             .fold(MIN_Y_AXIS_GUTTER, f32::max);
+        let (ror_min, ror_max) = ror_y_domain();
+        self.ror_label_gutter = ror_axis_ticks(ror_min, ror_max)
+            .into_iter()
+            .map(format_ror_tick)
+            .map(|label| measure_text_width(&label, px(TEXT_SIZE), window) + TEXT_GAP * 4.0)
+            .fold(MIN_ROR_AXIS_GUTTER, f32::max);
         vec![]
     }
 
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        let Some(geom) = PlotGeometry::compute(bounds, self.y_label_gutter, self.axis_config)
-        else {
+        let Some(geom) = PlotGeometry::compute(
+            bounds,
+            self.y_label_gutter,
+            self.ror_label_gutter,
+            self.axis_config,
+        ) else {
             return;
         };
 
         let plot_rect = geom.plot_bounds(bounds);
         let x_ticks = time_axis_ticks(geom.x_min, geom.x_max);
         let y_ticks = temp_axis_ticks(geom.y_min, geom.y_max);
+        let ror_ticks = ror_axis_ticks(geom.ror_min, geom.ror_max);
 
         // 1. Dashed interior grid lines at X (time) and Y (temperature) ticks,
         //    omitting ticks that sit directly on top of the solid left/bottom axis lines.
@@ -945,6 +1315,14 @@ impl Plot for RoastProfilePlot {
             .y_axis(true)
             .paint(&plot_rect, window, cx);
 
+        // Secondary right Y-axis line for Bean Temperature RoR (°C/min).
+        PlotAxis::new()
+            .stroke(cx.theme().border)
+            .x_axis(false)
+            .y(px(geom.plot_width()))
+            .y_axis(true)
+            .paint(&plot_rect, window, cx);
+
         let y_labels: Vec<Text> = y_ticks
             .into_iter()
             .filter_map(|temp| {
@@ -962,7 +1340,26 @@ impl Plot for RoastProfilePlot {
             .collect();
         PlotLabel::new(y_labels).paint(&bounds, window, cx);
 
-        // 3. Multi-channel temperature curves (ET, BT, Inlet), clipped to the plot frame.
+        let ror_color = ror_accent(cx);
+        let ror_y_labels: Vec<Text> = ror_ticks
+            .into_iter()
+            .filter_map(|ror| {
+                let y_px = geom.ror_scale.tick(&ror)?;
+                let label_y = (y_px - TEXT_SIZE * 0.5).max(0.0);
+                Some(
+                    Text::new(
+                        format_ror_tick(ror),
+                        point(px(geom.plot_right + TEXT_GAP * 3.0), px(label_y)),
+                        ror_color,
+                    )
+                    .align(TextAlign::Left),
+                )
+            })
+            .collect();
+        PlotLabel::new(ror_y_labels).paint(&bounds, window, cx);
+
+        // 3. Multi-channel temperature curves (ET, BT, Inlet) on left Y-axis and
+        //    Bean Temperature Rate of Rise (RoR) curve on right Y-axis, clipped to the plot frame.
         const LINE_STROKE_WIDTH: Pixels = px(2.0);
         let bleed = px(1.0);
         let clip_mask = ContentMask {
@@ -1004,6 +1401,36 @@ impl Plot for RoastProfilePlot {
 
                 prepared_lines.push(line);
             }
+        }
+
+        for segment in chart_bt_ror_segments(&self.samples, &self.events) {
+            let projected: Vec<(f32, f32)> = segment
+                .into_iter()
+                .filter_map(|(secs, ror)| {
+                    let x = geom.x_scale.tick(&secs)?;
+                    let y = geom.ror_scale.tick(&ror)?;
+                    (x.is_finite() && y.is_finite()).then_some((x, y))
+                })
+                .collect();
+
+            if projected.is_empty() {
+                continue;
+            }
+
+            let is_single_point = projected.len() == 1;
+            let mut line = Line::new()
+                .data(projected)
+                .x(|(x, _)| Some(*x))
+                .y(|(_, y)| Some(*y))
+                .stroke(ror_color)
+                .stroke_width(LINE_STROKE_WIDTH)
+                .curve(Curve::Natural);
+
+            if is_single_point {
+                line = line.dot().dot_size(LINE_STROKE_WIDTH).dot_fill(ror_color);
+            }
+
+            prepared_lines.push(line);
         }
 
         if !prepared_lines.is_empty() {
@@ -1128,7 +1555,12 @@ impl Plot for RoastProfilePlot {
         if self.samples.is_empty() && self.events.is_empty() {
             return None;
         }
-        let geom = PlotGeometry::compute(bounds, self.y_label_gutter, self.axis_config)?;
+        let geom = PlotGeometry::compute(
+            bounds,
+            self.y_label_gutter,
+            self.ror_label_gutter,
+            self.axis_config,
+        )?;
         let px_x = position.x.as_f32();
         let px_y = position.y.as_f32();
 
@@ -1205,7 +1637,7 @@ impl Plot for RoastProfilePlot {
         }
 
         let (nearest_ix, sample, sample_x) = nearest_sample?;
-        let dots: Vec<Point<Pixels>> = KapokChannel::ALL
+        let mut dots: Vec<Point<Pixels>> = KapokChannel::ALL
             .into_iter()
             .filter_map(|ch| {
                 let temp = sample.reading(ch)?;
@@ -1216,6 +1648,14 @@ impl Plot for RoastProfilePlot {
                 Some(point(px(sample_x), px(y)))
             })
             .collect();
+
+        if let Some(ror) = chart_bt_ror_at(&self.samples, &self.events, nearest_ix)
+            && ror >= geom.ror_min
+            && ror <= geom.ror_max
+            && let Some(y) = geom.ror_scale.tick(&ror)
+        {
+            dots.push(point(px(sample_x), px(y)));
+        }
 
         Some(TooltipState::new(
             nearest_ix,
@@ -1232,8 +1672,14 @@ impl Plot for RoastProfilePlot {
         _window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let geom = PlotGeometry::compute(bounds, self.y_label_gutter, self.axis_config)?;
+        let geom = PlotGeometry::compute(
+            bounds,
+            self.y_label_gutter,
+            self.ror_label_gutter,
+            self.axis_config,
+        )?;
         let ev_color = event_accent(cx);
+        let ror_color = ror_accent(cx);
 
         if state.index >= self.samples.len() {
             let ev = self.events.get(state.index - self.samples.len())?;
@@ -1296,6 +1742,24 @@ impl Plot for RoastProfilePlot {
             })
             .collect();
 
+        let bt_ror = chart_bt_ror_at(&self.samples, &self.events, state.index);
+        if let Some(ror) = bt_ror
+            && ror >= geom.ror_min
+            && ror <= geom.ror_max
+            && let (Some(x), Some(y)) = (
+                geom.x_scale.tick(&sample.elapsed_secs),
+                geom.ror_scale.tick(&ror),
+            )
+        {
+            dots.push(
+                Dot::new(point(px(x), px(y)))
+                    .size(HOVER_DOT_SIZE)
+                    .halo(HOVER_HALO_SIZE)
+                    .stroke(cx.theme().background)
+                    .fill(ror_color),
+            );
+        }
+
         let coincidental_events: Vec<&RoastEvent> = self
             .events
             .iter()
@@ -1338,6 +1802,7 @@ impl Plot for RoastProfilePlot {
             };
             tooltip = tooltip.row(channel_accent(ch, cx), ch.label(), value_text);
         }
+        tooltip = tooltip.row(ror_color, "RoR", format_ror(bt_ror));
 
         for ev in coincidental_events {
             tooltip = tooltip.row(
@@ -1465,9 +1930,11 @@ mod tests {
     fn plot_geometry_maps_default_and_custom_axis_ranges_accurately() {
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(452.0), px(330.0)));
 
-        // Default config: X = -1.0..=15.0 min (-60..=900s), Y = 0..=300 °C.
+        // Default config: X = -1.0..=15.0 min (-60..=900s), Y = 0..=380 °C, RoR = -20..=50 °C/min.
         let default_geom =
-            PlotGeometry::compute(bounds, 36.0, ChartAxisConfig::default()).expect("valid geom");
+            PlotGeometry::compute(bounds, 36.0, 32.0, ChartAxisConfig::default())
+                .expect("valid geom");
+        assert!(default_geom.plot_right <= bounds.size.width.as_f32() - MIN_ROR_AXIS_GUTTER + 1e-3);
         let x_minus_60 = default_geom.x_scale.tick(&-60.0).unwrap();
         let x_zero = default_geom.x_scale.tick(&0.0).unwrap();
         let x_900 = default_geom.x_scale.tick(&900.0).unwrap();
@@ -1487,10 +1954,29 @@ mod tests {
         assert!((y_mid - (default_geom.plot_top + default_geom.plot_height() * 0.5)).abs() < 1e-3);
         assert!((y_max - default_geom.plot_top).abs() < 1e-3);
 
+        let ror_min = default_geom
+            .ror_scale
+            .tick(&DEFAULT_ROR_MIN_C_PER_MIN)
+            .unwrap();
+        let ror_mid = default_geom
+            .ror_scale
+            .tick(&((DEFAULT_ROR_MIN_C_PER_MIN + DEFAULT_ROR_MAX_C_PER_MIN) * 0.5))
+            .unwrap();
+        let ror_max = default_geom
+            .ror_scale
+            .tick(&DEFAULT_ROR_MAX_C_PER_MIN)
+            .unwrap();
+        assert!((ror_min - default_geom.plot_bottom).abs() < 1e-3);
+        assert!(
+            (ror_mid - (default_geom.plot_top + default_geom.plot_height() * 0.5)).abs() < 1e-3
+        );
+        assert!((ror_max - default_geom.plot_top).abs() < 1e-3);
+
         // Custom config: X = 0.0..=10.0 min (0..=600s), Y = 100..=200 °C.
         let custom_geom = PlotGeometry::compute(
             bounds,
             36.0,
+            32.0,
             ChartAxisConfig {
                 x_min_mins: 0.0,
                 x_max_mins: 10.0,
@@ -1700,5 +2186,301 @@ mod tests {
         assert!(PhasesConfig::from_inputs(false, true, "0", false).is_err());
         assert!(PhasesConfig::from_inputs(false, true, "-20", false).is_err());
         assert!(PhasesConfig::from_inputs(false, true, "600", false).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn computes_and_formats_bt_only_ror_and_splits_segments_across_bt_dropouts() {
+        assert_eq!(ror_y_domain(), (-20.0, 50.0));
+        assert_eq!(
+            ror_axis_ticks(-20.0, 50.0),
+            vec![-20.0, -10.0, 0.0, 10.0, 20.0, 30.0, 40.0, 50.0]
+        );
+        assert_eq!(format_ror_tick(-20.0).as_ref(), "-20");
+        assert_eq!(format_ror_tick(0.0).as_ref(), "0");
+        assert_eq!(format_ror_tick(12.5).as_ref(), "12.5");
+
+        assert_eq!(format_ror(None), "--.- °C/min");
+        assert_eq!(format_ror(Some(f64::NAN)), "--.- °C/min");
+        assert_eq!(format_ror(Some(f64::INFINITY)), "--.- °C/min");
+        assert_eq!(format_ror(Some(0.0)), "0.0 °C/min");
+        assert_eq!(format_ror(Some(-0.02)), "0.0 °C/min");
+        assert_eq!(format_ror(Some(14.56)), "14.6 °C/min");
+        assert_eq!(format_ror(Some(-18.3)), "-18.3 °C/min");
+
+        assert!((compute_bt_ror_c_per_min(150.0, 150.9, 3.0).unwrap() - 18.0).abs() < 1e-9);
+        assert!((compute_bt_ror_c_per_min(190.0, 189.1, 3.0).unwrap() - -18.0).abs() < 1e-9);
+        assert_eq!(compute_bt_ror_c_per_min(150.0, 150.0, 3.0), Some(0.0));
+        assert_eq!(compute_bt_ror_c_per_min(150.0, 151.0, 0.0), None);
+        assert_eq!(compute_bt_ror_c_per_min(150.0, 151.0, -3.0), None);
+
+        assert_eq!(latest_bt_ror(&[]), None);
+
+        // ET and Inlet swings or sensor errors do NOT affect Bean-Temperature-only RoR;
+        // a BT sensor dropout leaves an honest gap without bridging across missing data.
+        let samples = [
+            RoastSample {
+                elapsed_secs: -3.0,
+                et: Some(210.0),
+                bt: Some(150.0),
+                inlet: Some(260.0),
+            },
+            RoastSample {
+                elapsed_secs: 0.0,
+                et: None,
+                bt: Some(150.6),
+                inlet: None,
+            },
+            RoastSample {
+                elapsed_secs: 3.0,
+                et: Some(180.0),
+                bt: Some(151.5),
+                inlet: Some(300.0),
+            },
+            RoastSample {
+                elapsed_secs: 6.0,
+                et: Some(185.0),
+                bt: None,
+                inlet: Some(270.0),
+            },
+            RoastSample {
+                elapsed_secs: 9.0,
+                et: Some(190.0),
+                bt: Some(153.0),
+                inlet: Some(275.0),
+            },
+            RoastSample {
+                elapsed_secs: 12.0,
+                et: Some(195.0),
+                bt: Some(153.5),
+                inlet: Some(280.0),
+            },
+        ];
+
+        let ror_vals = sample_bt_ror_values(&samples);
+        assert_eq!(ror_vals.len(), samples.len());
+        assert_eq!(ror_vals[0], None);
+        assert!((ror_vals[1].unwrap() - 12.0).abs() < 1e-6);
+        assert!((ror_vals[2].unwrap() - 18.0).abs() < 1e-6);
+        assert_eq!(ror_vals[3], None);
+        assert_eq!(ror_vals[4], None);
+        assert!((ror_vals[5].unwrap() - 10.0).abs() < 1e-6);
+
+        let segments = bt_ror_segments(&samples);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].len(), 2);
+        assert!((segments[0][0].0 - 0.0).abs() < 1e-6 && (segments[0][0].1 - 12.0).abs() < 1e-6);
+        assert!((segments[0][1].0 - 3.0).abs() < 1e-6 && (segments[0][1].1 - 18.0).abs() < 1e-6);
+        assert_eq!(segments[1].len(), 1);
+        assert!((segments[1][0].0 - 12.0).abs() < 1e-6 && (segments[1][0].1 - 10.0).abs() < 1e-6);
+
+        assert!((latest_bt_ror(&samples).unwrap() - 10.0).abs() < 1e-6);
+        assert_eq!(latest_bt_ror(&samples[..1]), None);
+        assert_eq!(latest_bt_ror(&samples[..4]), None);
+        assert_eq!(latest_bt_ror(&samples[..5]), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn detects_post_charge_turning_point_only_after_bt_declines_and_starts_rising() {
+        let charge = RoastEvent::new("Charge", 0.0, 195.0);
+        let sample = |elapsed_secs: f64, bt: Option<f64>| RoastSample {
+            elapsed_secs,
+            et: Some(200.0),
+            bt,
+            inlet: Some(250.0),
+        };
+
+        // 1. Pre-charge dip-and-rise before 00:00 is ignored; declining post-charge BT has not turned yet.
+        let declining = [
+            sample(-9.0, Some(160.0)),
+            sample(-6.0, Some(150.0)),
+            sample(-3.0, Some(195.0)),
+            sample(0.0, Some(195.0)),
+            sample(3.0, Some(165.0)),
+            sample(6.0, Some(120.0)),
+            sample(9.0, Some(102.4)),
+        ];
+        assert_eq!(detect_turning_point(&declining, &charge), None);
+
+        // 2. Flat plateau at 102.4 °C still has not started rising; further dip to 102.1 °C updates minimum,
+        //    and BT sensor dropout (`None`) is skipped cleanly before rising to 103.0 °C.
+        let with_plateau_and_rise = [
+            sample(0.0, Some(195.0)),
+            sample(3.0, Some(150.0)),
+            sample(6.0, Some(102.4)),
+            sample(9.0, Some(102.4)),
+            sample(12.0, None),
+            sample(15.0, Some(102.1)),
+            sample(18.0, Some(102.1)),
+            sample(21.0, Some(103.0)),
+        ];
+        assert_eq!(
+            detect_turning_point(&with_plateau_and_rise[..7], &charge),
+            None
+        );
+        assert_eq!(
+            detect_turning_point(&with_plateau_and_rise, &charge),
+            Some((15.0, 102.1))
+        );
+
+        // 3. Monotonically rising BT after Charge (never declined) does NOT generate a Turning Point.
+        let late_charge = RoastEvent::new("Charge", 0.0, 110.0);
+        let rising_only = [
+            sample(0.0, Some(110.0)),
+            sample(3.0, Some(114.0)),
+            sample(6.0, Some(119.5)),
+        ];
+        assert_eq!(detect_turning_point(&rising_only, &late_charge), None);
+
+        // 4. Slight initial BT uptick right after Charge before beans cool probe still finds real trough.
+        let uptick_then_dip = [
+            sample(0.0, Some(195.0)),
+            sample(3.0, Some(195.6)),
+            sample(6.0, Some(160.0)),
+            sample(9.0, Some(108.5)),
+            sample(12.0, Some(110.2)),
+        ];
+        assert_eq!(
+            detect_turning_point(&uptick_then_dip, &charge),
+            Some((9.0, 108.5))
+        );
+
+        // 5. Manual Charge between polls (no sample at 0.0s) compares first post-charge sample against Charge temp.
+        let mid_poll_charge = RoastEvent::new("Charge", 0.0, 197.0);
+        let mid_poll_samples = [
+            sample(-5.0, Some(196.0)),
+            sample(-2.0, Some(197.0)),
+            sample(1.0, Some(148.0)),
+            sample(4.0, Some(151.2)),
+        ];
+        assert_eq!(
+            detect_turning_point(&mid_poll_samples, &mid_poll_charge),
+            Some((1.0, 148.0))
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn chart_ror_curve_only_plots_after_turning_point_and_smooths_oscillations() {
+        let sample = |elapsed_secs: f64, bt: Option<f64>| RoastSample {
+            elapsed_secs,
+            et: Some(210.0),
+            bt,
+            inlet: Some(260.0),
+        };
+
+        // Pre-TP plunge (0s..=6s: 195 -> 150 -> 105 °C => -900 °C/min), followed by post-TP rise
+        // with 0.1 °C quantization sawtooth (raw RoR = [10, 12, 10, 12, 10] °C/min),
+        // then a BT dropout at 24s, and recovery segment (27s -> 30s -> 33s: raw RoR = [8, 12]).
+        let samples = [
+            sample(-3.0, Some(194.0)),
+            sample(0.0, Some(195.0)),
+            sample(3.0, Some(150.0)),
+            sample(6.0, Some(105.0)),
+            sample(9.0, Some(105.5)),  // raw RoR = +10.0
+            sample(12.0, Some(106.1)), // raw RoR = +12.0
+            sample(15.0, Some(106.6)), // raw RoR = +10.0
+            sample(18.0, Some(107.2)), // raw RoR = +12.0
+            sample(21.0, Some(107.7)), // raw RoR = +10.0
+            sample(24.0, None),        // BT dropout
+            sample(27.0, Some(110.0)), // recovery start
+            sample(30.0, Some(110.4)), // raw RoR = +8.0
+            sample(33.0, Some(111.0)), // raw RoR = +12.0
+        ];
+
+        // 1. Without a 'Turning Point' event, the chart draws NO RoR curve at all.
+        assert!(chart_bt_ror_segments(&samples, &[]).is_empty());
+        let charge_only = [RoastEvent::new("Charge", 0.0, 195.0)];
+        assert!(chart_bt_ror_segments(&samples, &charge_only).is_empty());
+        for ix in 0..samples.len() {
+            assert_eq!(chart_bt_ror_at(&samples, &charge_only, ix), None);
+        }
+
+        // 2. With 'Turning Point' at 00:06 (case-insensitive), all samples <= 00:06 are excluded
+        //    and post-TP segments are smoothed without pre-TP plunge bleed.
+        let events = [
+            RoastEvent::new("Charge", 0.0, 195.0),
+            RoastEvent::new(" turning point ", 6.0, 105.0),
+        ];
+        let plotted = chart_bt_ror_segments(&samples, &events);
+        assert_eq!(plotted.len(), 2);
+
+        // Segment 1 covers strictly > 6.0s: [9.0, 12.0, 15.0, 18.0, 21.0].
+        let seg0_times: Vec<f64> = plotted[0].iter().map(|&(t, _)| t).collect();
+        assert_eq!(seg0_times, vec![9.0, 12.0, 15.0, 18.0, 21.0]);
+        for &(_, ror) in &plotted[0] {
+            assert!(
+                ror >= 10.0 - 1e-9 && ror <= 11.1,
+                "expected causal smoothed RoR in 10.0..=11.1 °C/min (no pre-TP negative bleed), got {ror}"
+            );
+        }
+        // Verify sawtooth reversals [10, 12, 10, 12, 10] are eliminated into a smooth monotonic trajectory.
+        for pair in plotted[0].windows(2) {
+            assert!(
+                pair[1].1 >= pair[0].1,
+                "expected non-oscillating monotonic convergence toward 11.0 °C/min, got {:?}",
+                plotted[0]
+            );
+        }
+
+        // Segment 2 after BT dropout: [30.0, 33.0] smoothed causally from raw [8.0, 12.0].
+        assert_eq!(plotted[1].len(), 2);
+        assert!((plotted[1][0].0 - 30.0).abs() < 1e-9 && (plotted[1][0].1 - 8.0).abs() < 1e-9);
+        assert!((plotted[1][1].0 - 33.0).abs() < 1e-9);
+        assert!(plotted[1][1].1 > 8.2 && plotted[1][1].1 < 9.0);
+
+        // Tooltip lookup matches plotted post-TP smoothed points and returns None at/before Turning Point.
+        assert_eq!(chart_bt_ror_at(&samples, &events, 2), None); // 3.0s < TP
+        assert_eq!(chart_bt_ror_at(&samples, &events, 3), None); // 6.0s == TP
+        assert!(
+            (chart_bt_ror_at(&samples, &events, 6).unwrap() - plotted[0][2].1).abs() < 1e-9
+        ); // 15.0s > TP
+
+        // 3. Constant-RoR ramp (15.0 °C/min) has zero startup error across all post-TP points.
+        let steady_events = [RoastEvent::new("Turning Point", 6.0, 100.0)];
+        let steady_samples: Vec<RoastSample> = (0..10)
+            .map(|k| {
+                let secs = 6.0 + (k as f64) * 3.0;
+                sample(secs, Some(100.0 + (15.0 / 60.0) * (secs - 6.0)))
+            })
+            .collect();
+        let steady_plotted = chart_bt_ror_segments(&steady_samples, &steady_events);
+        assert_eq!(steady_plotted.len(), 1);
+        for &(_, ror) in &steady_plotted[0] {
+            assert!((ror - 15.0).abs() < 1e-9);
+        }
+
+        // 4. Causal non-jumping guarantee + strong live-tip damping on noisy live BT stream:
+        //    Appending new noisy samples NEVER alters any previously plotted RoR point, and
+        //    suppresses ±0.4 °C probe glitches (which cause ±16 °C/min raw 3s jumps) by >25x.
+        let bt_glitches = [0.0, 0.4, -0.4, 0.35, -0.35, 0.4, -0.3, 0.3];
+        let mut live_stream = vec![sample(6.0, Some(105.0))];
+        for k in 1..=28 {
+            let secs = 6.0 + (k as f64) * 3.0;
+            let dt_mins = (secs - 6.0) / 60.0;
+            // Smooth declining RoR from 20 -> 10 °C/min + noisy ±0.4 °C thermocouple spikes.
+            let smooth_bt = 105.0 + 20.0 * dt_mins - 2.0 * dt_mins * dt_mins;
+            let noisy_bt = smooth_bt + bt_glitches[k % bt_glitches.len()];
+            live_stream.push(sample(secs, Some(noisy_bt)));
+        }
+
+        let mut prev_curve: Vec<(f64, f64)> = Vec::new();
+        for end in 2..=live_stream.len() {
+            let cur = &chart_bt_ror_segments(&live_stream[..end], &steady_events)[0];
+            // Every previously plotted point stays bit-for-bit identical (zero retroactive jumping!).
+            assert_eq!(&cur[..prev_curve.len()], &prev_curve[..]);
+            prev_curve = cur.clone();
+        }
+
+        let raw_post_tp = &bt_ror_segments(&live_stream)[0];
+        let roughness = |pts: &[(f64, f64)]| -> f64 {
+            pts.windows(3)
+                .map(|w| (w[2].1 - 2.0 * w[1].1 + w[0].1).abs())
+                .sum()
+        };
+        let raw_roughness = roughness(raw_post_tp);
+        let smooth_roughness = roughness(&prev_curve);
+        assert!(
+            smooth_roughness * 25.0 < raw_roughness,
+            "expected >25x roughness reduction on live noisy BT stream, got raw={raw_roughness:.3}, smooth={smooth_roughness:.3}"
+        );
     }
 }
