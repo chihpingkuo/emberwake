@@ -801,6 +801,7 @@ pub(crate) fn format_ror(ror_c_per_min: Option<f64>) -> String {
 
 /// Computes Bean Temperature Rate of Rise (`°C/min`) between two consecutive finite BT readings
 /// separated by `dt_secs > 0.0`.
+#[cfg(test)]
 pub(crate) fn compute_bt_ror_c_per_min(
     prev_bt_c: f64,
     curr_bt_c: f64,
@@ -820,6 +821,7 @@ pub(crate) fn compute_bt_ror_c_per_min(
 
 /// Computes the Bean Temperature Rate of Rise (`°C/min`) at `samples[index]` using the immediately
 /// preceding sample `samples[index - 1]`. Returns `None` at index `0` or across BT sensor dropouts.
+#[cfg(test)]
 pub(crate) fn sample_bt_ror_at(samples: &[RoastSample], index: usize) -> Option<f64> {
     if index == 0 || index >= samples.len() {
         return None;
@@ -842,6 +844,7 @@ pub(crate) fn sample_bt_ror_values(samples: &[RoastSample]) -> Vec<Option<f64>> 
 
 /// Returns the Bean Temperature Rate of Rise (`°C/min`) at the most recent recorded sample,
 /// or `None` when fewer than 2 contiguous valid BT samples exist at the tail.
+#[cfg(test)]
 pub(crate) fn latest_bt_ror(samples: &[RoastSample]) -> Option<f64> {
     samples
         .len()
@@ -972,100 +975,151 @@ pub(crate) fn bt_ror_segments(samples: &[RoastSample]) -> Vec<Vec<(f64, f64)>> {
     segments
 }
 
-/// Computes a causally smoothed `(elapsed_secs, ror_c_per_min)` curve segment from contiguous
-/// post-`Turning Point` Bean Temperature readings `(elapsed_secs, bt_c)`:
-/// 1. Causal half-Gaussian weighted least-squares (WLS) linear regression of `BT(t)` over past
-///    post-TP samples only (`0 <= t_i - t_j <= 54s`, `sigma = 18s`), avoiding noisy 3-second
-///    2-point differentiation and fading older samples smoothly out of the back of the window.
-/// 2. Causal time-aware Exponential Moving Average (`tau = 12s`) over the WLS slopes.
-///
-/// Because every output point at `t_i` depends strictly on samples at `t_j <= t_i`, previously
-/// plotted points never jump or shift retroactively when new live samples arrive, and fresh
-/// probe fluctuations at the latest sample are heavily damped.
-fn causal_smooth_post_tp_bt_segment(
-    post_tp_bt: &[(f64, f64)],
-    tp_time_secs: f64,
-) -> Vec<(f64, f64)> {
-    const ROR_CAUSAL_OLS_SIGMA_SECS: f64 = 18.0;
-    const ROR_CAUSAL_OLS_WINDOW_SECS: f64 = 54.0;
-    const ROR_CAUSAL_EMA_TAU_SECS: f64 = 12.0;
+const ROR_CAUSAL_OLS_SIGMA_SECS: f64 = 18.0;
+const ROR_CAUSAL_OLS_WINDOW_SECS: f64 = 54.0;
+const ROR_CAUSAL_EMA_TAU_SECS: f64 = 12.0;
 
-    if post_tp_bt.len() < 2 {
-        return Vec::new();
+/// Computes the causal half-Gaussian weighted least-squares (WLS) slope (`°C/min`) at the last
+/// point of `bt_history` (`&(secs, bt_c)` sorted in strictly increasing time), looking back up
+/// to `ROR_CAUSAL_OLS_WINDOW_SECS` (`54s`, `sigma = 18s`).
+fn causal_wls_bt_slope_c_per_min(bt_history: &[(f64, f64)]) -> Option<f64> {
+    if bt_history.len() < 2 {
+        return None;
+    }
+    let &(target_secs, _) = bt_history.last()?;
+    if !target_secs.is_finite() {
+        return None;
     }
 
     let inv_two_sigma_sq = 0.5 / (ROR_CAUSAL_OLS_SIGMA_SECS * ROR_CAUSAL_OLS_SIGMA_SECS);
-    let mut plotted = Vec::with_capacity(post_tp_bt.len().saturating_sub(1));
+    let mut s0 = 0.0;
+    let mut s1 = 0.0;
+    let mut s2 = 0.0;
+    let mut y0 = 0.0;
+    let mut y1 = 0.0;
+
+    for &(past_secs, past_bt) in bt_history.iter().rev() {
+        let age_secs = target_secs - past_secs;
+        if !age_secs.is_finite() || !past_bt.is_finite() || age_secs < 0.0 {
+            continue;
+        }
+        if age_secs > ROR_CAUSAL_OLS_WINDOW_SECS {
+            break;
+        }
+        let dt = -age_secs;
+        let w = (-age_secs * age_secs * inv_two_sigma_sq).exp();
+        s0 += w;
+        s1 += w * dt;
+        s2 += w * dt * dt;
+        y0 += w * past_bt;
+        y1 += w * dt * past_bt;
+    }
+
+    if s0 <= 0.0 {
+        return None;
+    }
+    let mean_dt = s1 / s0;
+    let mean_bt = y0 / s0;
+    let var_dt = s2 - s1 * mean_dt;
+    if !var_dt.is_finite() || var_dt <= 1e-12 {
+        return None;
+    }
+    let cov_dt_bt = y1 - mean_bt * s1;
+    let ols_ror = (cov_dt_bt / var_dt) * SECS_PER_MIN;
+    ols_ror.is_finite().then_some(ols_ror)
+}
+
+/// Advances a causal time-aware Exponential Moving Average (`tau = 12s`) with a new `ols_ror`
+/// sample at `target_secs`, returning the normalized smoothed RoR (`°C/min`).
+fn advance_causal_ror_ema(
+    ema_state: &mut Option<(f64, f64)>,
+    target_secs: f64,
+    ols_ror: f64,
+) -> f64 {
+    let smoothed = match *ema_state {
+        None => {
+            *ema_state = Some((target_secs, ols_ror));
+            ols_ror
+        }
+        Some((prev_secs, prev_ema)) => {
+            let step_secs = (target_secs - prev_secs).max(0.0);
+            let alpha = if step_secs > 0.0 {
+                (1.0 - (-step_secs / ROR_CAUSAL_EMA_TAU_SECS).exp()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let next_ema = prev_ema + alpha * (ols_ror - prev_ema);
+            *ema_state = Some((target_secs, next_ema));
+            next_ema
+        }
+    };
+    if smoothed.abs() < 1e-9 { 0.0 } else { smoothed }
+}
+
+/// Computes a causally smoothed `(elapsed_secs, ror_c_per_min)` curve segment from contiguous
+/// Bean Temperature readings `(elapsed_secs, bt_c)`:
+/// 1. Causal half-Gaussian weighted least-squares (WLS) linear regression of `BT(t)` over past
+///    samples (`0 <= t_i - t_j <= 54s`, `sigma = 18s`).
+/// 2. Causal time-aware Exponential Moving Average (`tau = 12s`) over the WLS slopes.
+///
+/// When `emit_after_secs` is `Some(tp_secs)`, output points are emitted strictly for
+/// `elapsed_secs > tp_secs`.
+fn causal_smooth_bt_segment(
+    bt_points: &[(f64, f64)],
+    emit_after_secs: Option<f64>,
+) -> Vec<(f64, f64)> {
+    if bt_points.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut plotted = Vec::with_capacity(bt_points.len().saturating_sub(1));
     let mut ema_state: Option<(f64, f64)> = None;
 
-    for ix in 1..post_tp_bt.len() {
-        let (target_secs, _) = post_tp_bt[ix];
-        if target_secs <= tp_time_secs {
+    for ix in 1..bt_points.len() {
+        let (target_secs, _) = bt_points[ix];
+        if emit_after_secs.is_some_and(|min_secs| target_secs <= min_secs) {
             continue;
         }
-
-        let mut s0 = 0.0;
-        let mut s1 = 0.0;
-        let mut s2 = 0.0;
-        let mut y0 = 0.0;
-        let mut y1 = 0.0;
-
-        for j in (0..=ix).rev() {
-            let (past_secs, past_bt) = post_tp_bt[j];
-            let age_secs = target_secs - past_secs;
-            if !age_secs.is_finite() || age_secs < 0.0 {
-                continue;
-            }
-            if age_secs > ROR_CAUSAL_OLS_WINDOW_SECS {
-                break;
-            }
-            let dt = -age_secs;
-            let w = (-age_secs * age_secs * inv_two_sigma_sq).exp();
-            s0 += w;
-            s1 += w * dt;
-            s2 += w * dt * dt;
-            y0 += w * past_bt;
-            y1 += w * dt * past_bt;
-        }
-
-        if s0 <= 0.0 {
+        let Some(ols_ror) = causal_wls_bt_slope_c_per_min(&bt_points[..=ix]) else {
             continue;
-        }
-        let mean_dt = s1 / s0;
-        let mean_bt = y0 / s0;
-        let var_dt = s2 - s1 * mean_dt;
-        if !var_dt.is_finite() || var_dt <= 1e-12 {
-            continue;
-        }
-        let cov_dt_bt = y1 - mean_bt * s1;
-        let ols_ror = (cov_dt_bt / var_dt) * SECS_PER_MIN;
-        if !ols_ror.is_finite() {
-            continue;
-        }
-
-        let smoothed = match ema_state {
-            None => {
-                ema_state = Some((target_secs, ols_ror));
-                ols_ror
-            }
-            Some((prev_secs, prev_ema)) => {
-                let step_secs = (target_secs - prev_secs).max(0.0);
-                let alpha = if step_secs > 0.0 {
-                    (1.0 - (-step_secs / ROR_CAUSAL_EMA_TAU_SECS).exp()).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let next_ema = prev_ema + alpha * (ols_ror - prev_ema);
-                ema_state = Some((target_secs, next_ema));
-                next_ema
-            }
         };
-
-        let normalized = if smoothed.abs() < 1e-9 { 0.0 } else { smoothed };
+        let normalized = advance_causal_ror_ema(&mut ema_state, target_secs, ols_ror);
         plotted.push((target_secs, normalized));
     }
 
     plotted
+}
+
+fn trim_bt_segment_from_tp(
+    bt_seg: Vec<(f64, f64)>,
+    tp_time_secs: f64,
+    tp_temp_c: f64,
+) -> Vec<(f64, f64)> {
+    let started_at_or_before_tp = bt_seg
+        .first()
+        .is_some_and(|&(secs, _)| secs <= tp_time_secs + 1e-9);
+
+    let mut post_tp_bt: Vec<(f64, f64)> = Vec::new();
+    for (secs, bt) in bt_seg {
+        if secs < tp_time_secs - 1e-9 {
+            continue;
+        }
+        if post_tp_bt
+            .last()
+            .is_none_or(|&(prev_secs, _)| secs > prev_secs)
+        {
+            post_tp_bt.push((secs, bt));
+        }
+    }
+
+    if started_at_or_before_tp
+        && let Some(&(first_secs, _)) = post_tp_bt.first()
+        && first_secs > tp_time_secs + 1e-9
+    {
+        post_tp_bt.insert(0, (tp_time_secs, tp_temp_c));
+    }
+
+    post_tp_bt
 }
 
 /// Returns the causally smoothed Bean Temperature RoR (`°C/min`) segments to draw on the chart:
@@ -1084,31 +1138,8 @@ pub(crate) fn chart_bt_ror_segments(
     channel_segments(samples, KapokChannel::Bt)
         .into_iter()
         .filter_map(|bt_seg| {
-            let started_at_or_before_tp = bt_seg
-                .first()
-                .is_some_and(|&(secs, _)| secs <= tp_time_secs + 1e-9);
-
-            let mut post_tp_bt: Vec<(f64, f64)> = Vec::new();
-            for (secs, bt) in bt_seg {
-                if secs < tp_time_secs - 1e-9 {
-                    continue;
-                }
-                if post_tp_bt
-                    .last()
-                    .is_none_or(|&(prev_secs, _)| secs > prev_secs)
-                {
-                    post_tp_bt.push((secs, bt));
-                }
-            }
-
-            if started_at_or_before_tp
-                && let Some(&(first_secs, _)) = post_tp_bt.first()
-                && first_secs > tp_time_secs + 1e-9
-            {
-                post_tp_bt.insert(0, (tp_time_secs, tp_temp_c));
-            }
-
-            let smoothed = causal_smooth_post_tp_bt_segment(&post_tp_bt, tp_time_secs);
+            let post_tp_bt = trim_bt_segment_from_tp(bt_seg, tp_time_secs, tp_temp_c);
+            let smoothed = causal_smooth_bt_segment(&post_tp_bt, Some(tp_time_secs));
             (!smoothed.is_empty()).then_some(smoothed)
         })
         .collect()
@@ -1133,6 +1164,141 @@ pub(crate) fn chart_bt_ror_at(
         .into_iter()
         .flatten()
         .find_map(|(secs, ror)| ((secs - sample.elapsed_secs).abs() < 1e-9).then_some(ror))
+}
+
+/// Returns the causally smoothed Bean Temperature RoR (`°C/min`) for the most recent recorded
+/// sample so `ror-card` matches the smoothed RoR curve in the roast chart:
+/// - Once `'Turning Point'` exists, returns the exact plotted smoothed RoR at `samples.last()`.
+/// - Before `'Turning Point'` exists, applies the same causal WLS + EMA smoother to the latest
+///   contiguous Bean Temperature segment.
+/// - Returns `None` if `samples.last()` has no valid Bean Temperature reading.
+pub(crate) fn latest_smoothed_bt_ror(
+    samples: &[RoastSample],
+    events: &[RoastEvent],
+) -> Option<f64> {
+    let last_ix = samples.len().checked_sub(1)?;
+    let last = &samples[last_ix];
+    if !last.elapsed_secs.is_finite() || !last.bt.is_some_and(f64::is_finite) {
+        return None;
+    }
+
+    if find_turning_point_event(events).is_some() {
+        return chart_bt_ror_at(samples, events, last_ix);
+    }
+
+    let mut strictly_increasing_bt = Vec::new();
+    if let Some(bt_seg) = channel_segments(samples, KapokChannel::Bt).pop() {
+        for (secs, bt) in bt_seg {
+            if strictly_increasing_bt
+                .last()
+                .is_none_or(|&(prev_secs, _)| secs > prev_secs)
+            {
+                strictly_increasing_bt.push((secs, bt));
+            }
+        }
+    }
+    causal_smooth_bt_segment(&strictly_increasing_bt, None)
+        .last()
+        .map(|&(_, ror)| ror)
+}
+
+/// Bounded-memory causal Bean Temperature RoR tracker for live `Connected` polling,
+/// using the exact same causal WLS (`sigma = 18s`, `window = 54s`) + EMA (`tau = 12s`)
+/// smoothing pipeline as the roast chart.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveBtRorTracker {
+    bt_window: Vec<(f64, f64)>,
+    ema_state: Option<(f64, f64)>,
+    latest_ror: Option<f64>,
+}
+
+impl LiveBtRorTracker {
+    pub(crate) fn reset(&mut self) {
+        self.bt_window.clear();
+        self.ema_state = None;
+        self.latest_ror = None;
+    }
+
+    pub(crate) fn latest_ror(&self) -> Option<f64> {
+        self.latest_ror
+    }
+
+    pub(crate) fn push_poll(&mut self, elapsed_secs: f64, bt_opt: Option<f64>) -> Option<f64> {
+        let Some(bt) = bt_opt.filter(|v| v.is_finite() && elapsed_secs.is_finite()) else {
+            self.reset();
+            return None;
+        };
+
+        if self
+            .bt_window
+            .last()
+            .is_some_and(|&(prev_secs, _)| elapsed_secs <= prev_secs)
+        {
+            return self.latest_ror;
+        }
+
+        self.bt_window.push((elapsed_secs, bt));
+        let cutoff_secs = elapsed_secs - (ROR_CAUSAL_OLS_WINDOW_SECS + 6.0);
+        if self
+            .bt_window
+            .first()
+            .is_some_and(|&(oldest_secs, _)| oldest_secs < cutoff_secs)
+        {
+            self.bt_window.retain(|&(secs, _)| secs >= cutoff_secs);
+        }
+
+        if let Some(ols_ror) = causal_wls_bt_slope_c_per_min(&self.bt_window) {
+            let smoothed = advance_causal_ror_ema(&mut self.ema_state, elapsed_secs, ols_ror);
+            self.latest_ror = Some(smoothed);
+        } else {
+            self.latest_ror = None;
+        }
+
+        self.latest_ror
+    }
+
+    /// Seeds the live `Connected` tracker from a stopped `Recording` session (re-expressed in
+    /// raw elapsed seconds since `recording_started_at`) so `ror-card` preserves the final
+    /// smoothed chart RoR value on `Stop` and continues smoothing smoothly on subsequent polls.
+    pub(crate) fn sync_from_recording(
+        &mut self,
+        samples: &[RoastSample],
+        events: &[RoastEvent],
+        charge_offset_secs: f64,
+    ) {
+        self.reset();
+        let Some(last) = samples.last() else {
+            return;
+        };
+        if !last.elapsed_secs.is_finite() || !last.bt.is_some_and(f64::is_finite) {
+            return;
+        }
+
+        let Some(last_bt_seg) = channel_segments(samples, KapokChannel::Bt).pop() else {
+            return;
+        };
+
+        if let Some(tp) = find_turning_point_event(events) {
+            let tp_time_secs = tp.time_secs;
+            let post_tp = trim_bt_segment_from_tp(last_bt_seg, tp_time_secs, tp.temperature_c);
+            let Some(&(anchor_secs, anchor_bt)) = post_tp.first() else {
+                return;
+            };
+            self.bt_window
+                .push((anchor_secs + charge_offset_secs, anchor_bt));
+            for &(secs, bt) in &post_tp[1..] {
+                if secs > tp_time_secs {
+                    self.push_poll(secs + charge_offset_secs, Some(bt));
+                } else {
+                    self.bt_window.push((secs + charge_offset_secs, bt));
+                }
+            }
+        } else {
+            for (secs, bt) in last_bt_seg {
+                self.push_poll(secs + charge_offset_secs, Some(bt));
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
