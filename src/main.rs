@@ -22,13 +22,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::chart::{
-    ChartAxisConfig, LiveBtRorTracker, MAX_SUDDEN_DROP_WINDOW_SECS, PhasesConfig, RoastEvent,
-    RoastEventPreset, RoastPhase, RoastPhaseMetrics, RoastProfilePlot, RoastSample,
-    SUDDEN_BT_DROP_THRESHOLD_C, TURNING_POINT_EVENT_NAME, compute_roast_phases,
-    detect_turning_point, event_accent, find_preset_event, format_event_temp_value,
-    format_minutes_value, format_phase_percentage, format_phase_temp_diff, format_phase_time,
-    format_roast_time, format_ror, format_temp_value, latest_smoothed_bt_ror,
-    parse_roast_time_input, phase_accent, ror_accent,
+    AUTO_CHARGE_DROP_WINDOW_SECS, AUTO_DROP_BT_THRESHOLD_C, AUTO_DROP_WINDOW_SECS,
+    ChartAxisConfig, LiveBtRorTracker, PhasesConfig, RoastEvent, RoastEventPreset, RoastPhase,
+    RoastPhaseMetrics, RoastProfilePlot, RoastSample, SUDDEN_BT_DROP_THRESHOLD_C,
+    TURNING_POINT_EVENT_NAME, compute_roast_phases, detect_sudden_bt_drop, detect_turning_point,
+    event_accent, find_preset_event, format_event_temp_value, format_minutes_value,
+    format_phase_percentage, format_phase_temp_diff, format_phase_time, format_roast_time,
+    format_ror, format_temp_value, latest_smoothed_bt_ror, parse_roast_time_input, phase_accent,
+    ror_accent,
 };
 use crate::kapok::{
     BAUD_RATE, DEFAULT_POLL_INTERVAL_SECS, DEFAULT_PORT_NAME, KapokChannel, KapokSerialReader,
@@ -2169,24 +2170,33 @@ impl Emberwake {
         };
 
         let mut curr_time_secs = curr_time_secs;
-        let dt_secs = curr_time_secs - prev_time_secs;
-        let max_drop_window_secs =
-            MAX_SUDDEN_DROP_WINDOW_SECS.max(self.poll_interval.as_secs_f64() * 2.5);
-        let is_sudden_bt_drop = dt_secs > 0.0
-            && dt_secs <= max_drop_window_secs
-            && (prev_bt - curr_bt) >= SUDDEN_BT_DROP_THRESHOLD_C;
+        let poll_interval_secs = self.poll_interval.as_secs_f64();
 
-        // 1. Automatic 'Charge' detection when Bean Temperature drops suddenly.
+        // 1. Automatic 'Charge' detection when Bean Temperature drops suddenly
+        //    (only before any later roast milestone has been marked).
         if self.phases_config.auto_charge
             && !self.has_event_named(RoastEventPreset::Charge.label())
-            && is_sudden_bt_drop
+            && !self.has_event_named(TURNING_POINT_EVENT_NAME)
+            && !self.has_event_named(RoastEventPreset::DryEnd.label())
+            && !self.has_event_named(RoastEventPreset::FirstCrack.label())
+            && !self.has_event_named(RoastEventPreset::FirstCrackEnd.label())
+            && !self.has_event_named(RoastEventPreset::SecondCrack.label())
+            && !self.has_event_named(RoastEventPreset::SecondCrackEnd.label())
+            && !self.has_event_named(RoastEventPreset::Drop.label())
+            && let Some(charge_drop) = detect_sudden_bt_drop(
+                &self.samples[..=curr_idx],
+                poll_interval_secs,
+                AUTO_CHARGE_DROP_WINDOW_SECS,
+                SUDDEN_BT_DROP_THRESHOLD_C,
+                None,
+            )
         {
-            let charge_delta = prev_time_secs;
+            let charge_delta = charge_drop.peak_time_secs;
             self.rebase_roast_time(charge_delta);
             self.events.push(RoastEvent::new(
                 RoastEventPreset::Charge.label(),
                 0.0,
-                prev_bt,
+                charge_drop.peak_bt_c,
             ));
             self.events
                 .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
@@ -2194,7 +2204,7 @@ impl Emberwake {
                 "Roast event auto-detected: {} @ {} ({:.1} °C)",
                 RoastEventPreset::Charge.label(),
                 format_roast_time(0.0),
-                prev_bt
+                charge_drop.peak_bt_c
             );
             prev_time_secs = self.samples[prev_idx].elapsed_secs;
             curr_time_secs = self.samples[curr_idx].elapsed_secs;
@@ -2256,28 +2266,31 @@ impl Emberwake {
         // 4. Automatic 'Drop' detection when Bean Temperature drops suddenly (only after '1st Crack').
         if self.phases_config.auto_drop
             && !self.has_event_named(RoastEventPreset::Drop.label())
-            && is_sudden_bt_drop
-            && let Some(first_crack) =
+            && let Some(crack_anchor) =
                 find_preset_event(&self.events, RoastEventPreset::FirstCrack)
-            && curr_time_secs > first_crack.time_secs
+                    .or_else(|| find_preset_event(&self.events, RoastEventPreset::FirstCrackEnd))
+                    .or_else(|| find_preset_event(&self.events, RoastEventPreset::SecondCrack))
+                    .or_else(|| find_preset_event(&self.events, RoastEventPreset::SecondCrackEnd))
+            && let Some(drop_detected) = detect_sudden_bt_drop(
+                &self.samples[..=curr_idx],
+                poll_interval_secs,
+                AUTO_DROP_WINDOW_SECS,
+                AUTO_DROP_BT_THRESHOLD_C,
+                Some(crack_anchor),
+            )
         {
-            let (drop_time_secs, drop_temp_c) = if prev_time_secs >= first_crack.time_secs {
-                (prev_time_secs, prev_bt)
-            } else {
-                (first_crack.time_secs, first_crack.temperature_c)
-            };
             self.events.push(RoastEvent::new(
                 RoastEventPreset::Drop.label(),
-                drop_time_secs,
-                drop_temp_c,
+                drop_detected.peak_time_secs,
+                drop_detected.peak_bt_c,
             ));
             self.events
                 .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
             println!(
                 "Roast event auto-detected: {} @ {} ({:.1} °C)",
                 RoastEventPreset::Drop.label(),
-                format_roast_time(drop_time_secs),
-                drop_temp_c
+                format_roast_time(drop_detected.peak_time_secs),
+                drop_detected.peak_bt_c
             );
         }
     }
@@ -6451,6 +6464,224 @@ mod tests {
         view.read_with(cx, |app, _| {
             let times: Vec<f64> = app.samples.iter().map(|s| s.elapsed_secs).collect();
             assert_eq!(times, vec![0.0, 1.0, 2.5, 4.0, 6.0]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn auto_drop_detects_gradual_post_first_crack_bt_decline_at_default_2s_polling_interval(
+        cx: &mut TestAppContext,
+    ) {
+        let scripted = ScriptedSource {
+            snapshots: VecDeque::from([
+                // Connected poll (On)
+                KapokSnapshot {
+                    et: Ok(195.0),
+                    bt: Ok(188.0),
+                    inlet: Ok(240.0),
+                    port_error: None,
+                },
+                // Sample #1 (raw 00:00 -> Charge peak 195.0 °C)
+                KapokSnapshot {
+                    et: Ok(202.0),
+                    bt: Ok(195.0),
+                    inlet: Ok(245.0),
+                    port_error: None,
+                },
+                // Sample #2 (00:02 -> Charge plunge 172.0 °C -> auto-Charge @ 00:00, 195.0 °C)
+                KapokSnapshot {
+                    et: Ok(182.0),
+                    bt: Ok(172.0),
+                    inlet: Ok(246.0),
+                    port_error: None,
+                },
+                // Sample #3 (00:04 -> Turning Point trough 104.0 °C)
+                KapokSnapshot {
+                    et: Ok(164.0),
+                    bt: Ok(104.0),
+                    inlet: Ok(250.0),
+                    port_error: None,
+                },
+                // Sample #4 (00:06 -> rises to 152.0 °C -> auto-Turning Point @ 00:04 & auto-Dry End @ 00:06)
+                KapokSnapshot {
+                    et: Ok(184.0),
+                    bt: Ok(152.0),
+                    inlet: Ok(258.0),
+                    port_error: None,
+                },
+                // Sample #5 (00:08 -> BT = 196.0 °C -> user clicks 1st Crack)
+                KapokSnapshot {
+                    et: Ok(214.0),
+                    bt: Ok(196.0),
+                    inlet: Ok(268.0),
+                    port_error: None,
+                },
+                // Sample #6 (00:10 -> Develop rises to 204.5 °C)
+                KapokSnapshot {
+                    et: Ok(222.0),
+                    bt: Ok(204.5),
+                    inlet: Ok(272.0),
+                    port_error: None,
+                },
+                // Sample #7 (00:12 -> Drop peak 208.0 °C right as discharge door opens)
+                KapokSnapshot {
+                    et: Ok(225.0),
+                    bt: Ok(208.0),
+                    inlet: Ok(274.0),
+                    port_error: None,
+                },
+                // Sample #8 (00:14 -> BT rolls over by -0.6 °C to 207.4 °C; < 3.0 °C per 2s step)
+                KapokSnapshot {
+                    et: Ok(221.0),
+                    bt: Ok(207.4),
+                    inlet: Ok(265.0),
+                    port_error: None,
+                },
+                // Sample #9 (00:16 -> BT cools by -1.1 °C to 206.3 °C; cumulative -1.7 °C)
+                KapokSnapshot {
+                    et: Ok(215.0),
+                    bt: Ok(206.3),
+                    inlet: Ok(250.0),
+                    port_error: None,
+                },
+                // Sample #10 (00:18 -> BT cools by -1.3 °C to 205.0 °C; cumulative -3.0 °C >= 2.5 °C -> auto-Drop @ 00:12, 208.0 °C!)
+                KapokSnapshot {
+                    et: Ok(208.0),
+                    bt: Ok(205.0),
+                    inlet: Ok(236.0),
+                    port_error: None,
+                },
+                // Sample #11 (00:20 -> cooldown continues 203.4 °C -> Drop must not duplicate)
+                KapokSnapshot {
+                    et: Ok(201.0),
+                    bt: Ok(203.4),
+                    inlet: Ok(224.0),
+                    port_error: None,
+                },
+                // Second run (mid-roast start without Charge):
+                // Sample #1 (00:00 -> 197.0 °C -> user clicks 1st Crack)
+                KapokSnapshot {
+                    et: Ok(214.0),
+                    bt: Ok(197.0),
+                    inlet: Ok(268.0),
+                    port_error: None,
+                },
+                // Sample #2 (00:02 -> peak 206.0 °C)
+                KapokSnapshot {
+                    et: Ok(223.0),
+                    bt: Ok(206.0),
+                    inlet: Ok(272.0),
+                    port_error: None,
+                },
+                // Sample #3 (00:04 -> cools -1.6 °C to 204.4 °C)
+                KapokSnapshot {
+                    et: Ok(218.0),
+                    bt: Ok(204.4),
+                    inlet: Ok(258.0),
+                    port_error: None,
+                },
+                // Sample #4 (00:06 -> cools -1.7 °C to 202.7 °C; cum -3.3 °C -> auto-Drop @ 00:02, NOT Charge!)
+                KapokSnapshot {
+                    et: Ok(210.0),
+                    bt: Ok(202.7),
+                    inlet: Ok(240.0),
+                    port_error: None,
+                },
+            ]),
+            reads: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let (handle, view) = mount_test_window(cx, size(px(1080.), px(720.)), Box::new(scripted));
+
+        // Confirm default 2-second polling interval is active with NO override.
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.poll_interval, Duration::from_secs(2));
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("on-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("start-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Advance 8s (4 × 2s polls -> 00:08, BT = 196.0 °C) and click 1st Crack.
+        cx.executor().advance_clock(POLL_INTERVAL * 4);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("event-btn-1st-crack", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Advance through 00:10 (204.5), 00:12 (208.0 peak), 00:14 (207.4), 00:16 (206.3):
+        // Drop has not fired yet at -1.7 °C cumulative drop.
+        cx.executor().advance_clock(POLL_INTERVAL * 4);
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(!app.has_event_named("Drop"));
+        });
+
+        // Advance 2s -> 00:18 (BT = 205.0 °C, cumulative -3.0 °C from 208.0 °C peak although every
+        // single 2s step was <= 1.3 °C): auto-generates Drop at the true peak (00:12, 208.0 °C)!
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.events,
+                vec![
+                    RoastEvent::new("Charge", 0.0, 195.0),
+                    RoastEvent::new("Turning Point", 4.0, 104.0),
+                    RoastEvent::new("Dry End", 6.0, 152.0),
+                    RoastEvent::new("1st Crack", 8.0, 196.0),
+                    RoastEvent::new("Drop", 12.0, 208.0),
+                ]
+            );
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Develop locked at [00:08 .. 00:12] = 00:04, +12.0 °C (208.0 - 196.0).
+            assert_eq!(window.find("phase-time-develop").value(), Some("00:04"));
+            assert_eq!(window.find("phase-temp-develop").value(), Some("+12.0 °C"));
+
+            // Verify mid-roast recording (without Charge): auto_drop fires cleanly at 2s polling
+            // without auto_charge hijacking the post-1st-Crack drop.
+            window.click("stop-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("start-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("event-btn-1st-crack", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.executor().advance_clock(POLL_INTERVAL * 3);
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.events,
+                vec![
+                    RoastEvent::new("1st Crack", 0.0, 197.0),
+                    RoastEvent::new("Drop", 2.0, 206.0),
+                ]
+            );
         });
     }
 }
