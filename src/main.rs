@@ -31,11 +31,25 @@ use crate::chart::{
     parse_roast_time_input, phase_accent, ror_accent,
 };
 use crate::kapok::{
-    BAUD_RATE, DEFAULT_PORT_NAME, KapokChannel, KapokSerialReader, KapokSnapshot, POLL_INTERVAL,
+    BAUD_RATE, DEFAULT_POLL_INTERVAL_SECS, DEFAULT_PORT_NAME, KapokChannel, KapokSerialReader,
+    KapokSnapshot, MAX_POLL_INTERVAL_SECS, MIN_POLL_INTERVAL_SECS, POLL_INTERVAL,
     TemperatureSource,
 };
 
-actions!(emberwake, [OpenAxisConfig, OpenEditEvents, OpenPhasesConfig]);
+actions!(
+    emberwake,
+    [
+        OpenAxisConfig,
+        OpenEditEvents,
+        OpenPhasesConfig,
+        SetPollInterval1s,
+        SetPollInterval2s,
+        SetPollInterval3s,
+        SetPollInterval5s,
+        SetPollInterval10s,
+        OpenPollingIntervalConfig,
+    ]
+);
 
 pub(crate) const CONFIG_MENU_LABEL: &str = "Config";
 pub(crate) const AXIS_CONFIG_MENU_ITEM_LABEL: &str = "Chart Axis Range...";
@@ -44,21 +58,104 @@ pub(crate) const EDIT_EVENTS_MENU_ITEM_LABEL: &str = "Edit Events...";
 pub(crate) const EDIT_EVENTS_DIALOG_TITLE: &str = "Edit Events";
 pub(crate) const PHASES_CONFIG_MENU_ITEM_LABEL: &str = "Phases...";
 pub(crate) const PHASES_CONFIG_DIALOG_TITLE: &str = "Phases";
+pub(crate) const POLLING_INTERVAL_MENU_LABEL: &str = "Polling Interval";
+pub(crate) const POLL_INTERVAL_1S_MENU_ITEM_LABEL: &str = "1 Second";
+pub(crate) const POLL_INTERVAL_2S_MENU_ITEM_LABEL: &str = "2 Seconds";
+pub(crate) const POLL_INTERVAL_3S_MENU_ITEM_LABEL: &str = "3 Seconds";
+pub(crate) const POLL_INTERVAL_5S_MENU_ITEM_LABEL: &str = "5 Seconds";
+pub(crate) const POLL_INTERVAL_10S_MENU_ITEM_LABEL: &str = "10 Seconds";
+pub(crate) const POLL_INTERVAL_CUSTOM_MENU_ITEM_LABEL: &str = "Custom...";
+pub(crate) const POLLING_INTERVAL_DIALOG_TITLE: &str = "Polling Interval";
+
+const POLL_INTERVAL_1S: Duration = Duration::from_secs(1);
+const POLL_INTERVAL_2S: Duration = Duration::from_secs(2);
+const POLL_INTERVAL_3S: Duration = Duration::from_secs(3);
+const POLL_INTERVAL_5S: Duration = Duration::from_secs(5);
+const POLL_INTERVAL_10S: Duration = Duration::from_secs(10);
+
+const PRESET_POLL_INTERVALS: [Duration; 5] = [
+    POLL_INTERVAL_1S,
+    POLL_INTERVAL_2S,
+    POLL_INTERVAL_3S,
+    POLL_INTERVAL_5S,
+    POLL_INTERVAL_10S,
+];
 
 const ROAST_CLOCK_INTERVAL: Duration = Duration::from_secs(1);
 
-fn build_app_menus() -> Vec<Menu> {
+pub(crate) fn format_poll_interval_secs(secs: f64) -> String {
+    let millis = (secs * 1000.0).round() as u64;
+    if millis.is_multiple_of(1000) {
+        format!("{}", millis / 1000)
+    } else if millis.is_multiple_of(100) {
+        format!("{:.1}", millis as f64 / 1000.0)
+    } else if millis.is_multiple_of(10) {
+        format!("{:.2}", millis as f64 / 1000.0)
+    } else {
+        format!("{:.3}", millis as f64 / 1000.0)
+    }
+}
+
+pub(crate) fn format_poll_interval_duration(interval: Duration) -> String {
+    format_poll_interval_secs(interval.as_secs_f64())
+}
+
+pub(crate) fn parse_poll_interval_input(raw: &str) -> Result<Duration, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Polling interval cannot be empty.".to_string());
+    }
+    let secs: f64 = trimmed
+        .parse()
+        .map_err(|_| "Polling interval must be a valid number of seconds.".to_string())?;
+    if !secs.is_finite() {
+        return Err("Polling interval must be a finite number.".to_string());
+    }
+    if !(MIN_POLL_INTERVAL_SECS..=MAX_POLL_INTERVAL_SECS).contains(&secs) {
+        return Err(format!(
+            "Polling interval must be between {} and {} seconds.",
+            format_poll_interval_secs(MIN_POLL_INTERVAL_SECS),
+            format_poll_interval_secs(MAX_POLL_INTERVAL_SECS),
+        ));
+    }
+    let millis = (secs * 1000.0).round() as u64;
+    Ok(Duration::from_millis(millis))
+}
+
+fn build_app_menus(poll_interval: Duration) -> Vec<Menu> {
+    let is_custom = !PRESET_POLL_INTERVALS.contains(&poll_interval);
     vec![Menu::new(CONFIG_MENU_LABEL).items([
         MenuItem::action(AXIS_CONFIG_MENU_ITEM_LABEL, OpenAxisConfig),
         MenuItem::action(EDIT_EVENTS_MENU_ITEM_LABEL, OpenEditEvents),
         MenuItem::action(PHASES_CONFIG_MENU_ITEM_LABEL, OpenPhasesConfig),
+        MenuItem::submenu(Menu::new(POLLING_INTERVAL_MENU_LABEL).items([
+            MenuItem::action(POLL_INTERVAL_1S_MENU_ITEM_LABEL, SetPollInterval1s)
+                .checked(poll_interval == POLL_INTERVAL_1S),
+            MenuItem::action(POLL_INTERVAL_2S_MENU_ITEM_LABEL, SetPollInterval2s)
+                .checked(poll_interval == POLL_INTERVAL_2S),
+            MenuItem::action(POLL_INTERVAL_3S_MENU_ITEM_LABEL, SetPollInterval3s)
+                .checked(poll_interval == POLL_INTERVAL_3S),
+            MenuItem::action(POLL_INTERVAL_5S_MENU_ITEM_LABEL, SetPollInterval5s)
+                .checked(poll_interval == POLL_INTERVAL_5S),
+            MenuItem::action(POLL_INTERVAL_10S_MENU_ITEM_LABEL, SetPollInterval10s)
+                .checked(poll_interval == POLL_INTERVAL_10S),
+            MenuItem::separator(),
+            MenuItem::action(
+                POLL_INTERVAL_CUSTOM_MENU_ITEM_LABEL,
+                OpenPollingIntervalConfig,
+            )
+            .checked(is_custom),
+        ])),
     ])]
 }
 
-fn configure_app_menus(cx: &mut App) {
-    let owned: Vec<OwnedMenu> = build_app_menus().into_iter().map(Menu::owned).collect();
+fn configure_app_menus(poll_interval: Duration, cx: &mut App) {
+    let owned: Vec<OwnedMenu> = build_app_menus(poll_interval)
+        .into_iter()
+        .map(Menu::owned)
+        .collect();
     GlobalState::global_mut(cx).set_app_menus(owned);
-    cx.set_menus(build_app_menus());
+    cx.set_menus(build_app_menus(poll_interval));
 }
 
 /// Returns the consistent theme accent color for a thermocouple channel across cards and chart.
@@ -1038,6 +1135,152 @@ impl Render for PhasesConfigForm {
     }
 }
 
+struct PollingIntervalConfigForm {
+    emberwake: WeakEntity<Emberwake>,
+    interval_input: Entity<InputState>,
+    error_message: Option<String>,
+    error_input: Option<SharedString>,
+    _subscription: Subscription,
+}
+
+impl PollingIntervalConfigForm {
+    fn new(
+        initial: Duration,
+        emberwake: WeakEntity<Emberwake>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let interval_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(format_poll_interval_duration(initial))
+                .step(0.5)
+        });
+
+        let subscription = cx.subscribe(&interval_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && this.error_message.take().is_some() {
+                this.error_input = None;
+                cx.notify();
+            }
+        });
+
+        Self {
+            emberwake,
+            interval_input,
+            error_message: None,
+            error_input: None,
+            _subscription: subscription,
+        }
+    }
+
+    fn current_input_value(&self, cx: &App) -> SharedString {
+        self.interval_input.read(cx).value()
+    }
+
+    fn try_apply(&mut self, cx: &mut Context<Self>) -> bool {
+        let raw_val = self.current_input_value(cx);
+        match parse_poll_interval_input(&raw_val) {
+            Ok(interval) => {
+                self.error_message = None;
+                self.error_input = None;
+                let _ = self.emberwake.update(cx, |app, cx| {
+                    app.set_poll_interval(interval, cx);
+                });
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+                self.error_input = Some(raw_val);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn reset_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.interval_input.update(cx, |state, cx| {
+            state.set_value(
+                format_poll_interval_secs(DEFAULT_POLL_INTERVAL_SECS),
+                window,
+                cx,
+            );
+        });
+        self.error_message = None;
+        self.error_input = None;
+        cx.notify();
+    }
+}
+
+impl Render for PollingIntervalConfigForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self
+            .error_input
+            .as_ref()
+            .is_some_and(|snapshot| *snapshot != self.current_input_value(cx))
+        {
+            self.error_message = None;
+            self.error_input = None;
+        }
+
+        v_flex()
+            .id("polling-interval-panel")
+            .test_support()
+            .w_full()
+            .gap_3()
+            .child(
+                Label::new(
+                    "Set how often Emberwake polls thermocouple temperature readings (0.5 to 60 seconds).",
+                )
+                .id("polling-interval-description")
+                .text_xs()
+                .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .p_3()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().group_box)
+                    .child(
+                        Label::new("Polling Interval")
+                            .id("polling-interval-label")
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .id("polling-interval-field")
+                            .test_support()
+                            .w(px(156.))
+                            .flex_shrink_0()
+                            .child(
+                                NumberInput::new(&self.interval_input)
+                                    .accessibility_label("Polling Interval (seconds)")
+                                    .suffix(
+                                        Label::new("s")
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
+                            ),
+                    ),
+            )
+            .when_some(self.error_message.clone(), |this, err| {
+                this.child(
+                    Label::new(err)
+                        .id("polling-interval-error")
+                        .text_xs()
+                        .text_color(cx.theme().danger),
+                )
+            })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AppState {
     Idle,
@@ -1060,10 +1303,12 @@ struct Emberwake {
     menu_bar: Entity<AppMenuBar>,
     axis_config: ChartAxisConfig,
     phases_config: PhasesConfig,
+    poll_interval: Duration,
     state: AppState,
     poll_session_id: u64,
     roast_session_id: u64,
     recording_started_at: Option<Instant>,
+    last_poll_started_at: Option<Instant>,
     elapsed_secs: u64,
     charge_offset_secs: f64,
     sample_count: u64,
@@ -1091,7 +1336,8 @@ impl Emberwake {
     }
 
     fn with_source(source: Box<dyn TemperatureSource>, cx: &mut Context<Self>) -> Self {
-        configure_app_menus(cx);
+        let poll_interval = POLL_INTERVAL;
+        configure_app_menus(poll_interval, cx);
         let focus_handle = cx.focus_handle();
         let menu_bar = AppMenuBar::new(cx);
         Self {
@@ -1099,10 +1345,12 @@ impl Emberwake {
             menu_bar,
             axis_config: ChartAxisConfig::default(),
             phases_config: PhasesConfig::default(),
+            poll_interval,
             state: AppState::Idle,
             poll_session_id: 0,
             roast_session_id: 0,
             recording_started_at: None,
+            last_poll_started_at: None,
             elapsed_secs: 0,
             charge_offset_secs: 0.0,
             sample_count: 0,
@@ -1149,6 +1397,31 @@ impl Emberwake {
             self.phases_config = phases_config;
             cx.notify();
         }
+    }
+
+    fn set_poll_interval(&mut self, poll_interval: Duration, cx: &mut Context<Self>) {
+        if self.poll_interval == poll_interval {
+            return;
+        }
+        self.poll_interval = poll_interval;
+        configure_app_menus(poll_interval, cx);
+        self.menu_bar.update(cx, |bar, cx| {
+            bar.reload(cx);
+        });
+
+        println!(
+            "Polling interval updated: {}s",
+            format_poll_interval_duration(poll_interval)
+        );
+
+        if self.state != AppState::Idle {
+            let now = cx.background_executor().now();
+            let next_poll_at = self
+                .last_poll_started_at
+                .map_or(now, |last| (last + poll_interval).max(now));
+            self.start_polling(next_poll_at, cx);
+        }
+        cx.notify();
     }
 
     fn set_events(&mut self, mut events: Vec<RoastEvent>, cx: &mut Context<Self>) {
@@ -1437,6 +1710,121 @@ impl Emberwake {
         self.open_axis_config_dialog(window, cx);
     }
 
+    fn on_set_poll_interval_1s(
+        &mut self,
+        _: &SetPollInterval1s,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_poll_interval(POLL_INTERVAL_1S, cx);
+    }
+
+    fn on_set_poll_interval_2s(
+        &mut self,
+        _: &SetPollInterval2s,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_poll_interval(POLL_INTERVAL_2S, cx);
+    }
+
+    fn on_set_poll_interval_3s(
+        &mut self,
+        _: &SetPollInterval3s,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_poll_interval(POLL_INTERVAL_3S, cx);
+    }
+
+    fn on_set_poll_interval_5s(
+        &mut self,
+        _: &SetPollInterval5s,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_poll_interval(POLL_INTERVAL_5S, cx);
+    }
+
+    fn on_set_poll_interval_10s(
+        &mut self,
+        _: &SetPollInterval10s,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_poll_interval(POLL_INTERVAL_10S, cx);
+    }
+
+    fn on_open_polling_interval_config(
+        &mut self,
+        _: &OpenPollingIntervalConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_polling_interval_dialog(window, cx);
+    }
+
+    fn open_polling_interval_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+
+        let initial = self.poll_interval;
+        let emberwake = cx.weak_entity();
+        let form = cx.new(|cx| PollingIntervalConfigForm::new(initial, emberwake, window, cx));
+        let interval_input = form.read(cx).interval_input.clone();
+        let initial_focus = Cell::new(true);
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                interval_input.focus_handle(cx).focus(window, cx);
+            }
+
+            let form_for_ok = form.clone();
+            let form_for_reset = form.clone();
+            let form_for_apply = form.clone();
+
+            dialog
+                .title(POLLING_INTERVAL_DIALOG_TITLE)
+                .w(px(420.))
+                .on_ok(move |_, _, cx| form_for_ok.update(cx, |f, cx| f.try_apply(cx)))
+                .child(form.clone())
+                .footer(
+                    DialogFooter::new()
+                        .w_full()
+                        .justify_between()
+                        .child(
+                            Button::new("polling-interval-reset")
+                                .ghost()
+                                .label("Reset Defaults")
+                                .on_click(move |_, window, cx| {
+                                    form_for_reset.update(cx, |f, cx| f.reset_defaults(window, cx));
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("polling-interval-cancel")
+                                        .label("Cancel")
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("polling-interval-apply")
+                                        .primary()
+                                        .label("Apply")
+                                        .on_click(move |_, window, cx| {
+                                            if form_for_apply.update(cx, |f, cx| f.try_apply(cx)) {
+                                                window.close_dialog(cx);
+                                            }
+                                        }),
+                                ),
+                        ),
+                )
+        });
+    }
+
     fn open_axis_config_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
@@ -1513,14 +1901,30 @@ impl Emberwake {
             .child(self.menu_bar.clone())
     }
 
-    fn start_polling(&mut self, poll_anchor: Instant, cx: &mut Context<Self>) {
+    fn start_polling(&mut self, first_poll_at: Instant, cx: &mut Context<Self>) {
         self.poll_session_id = self.poll_session_id.wrapping_add(1);
         let poll_session = self.poll_session_id;
+        let poll_interval = self.poll_interval;
         let source = Arc::clone(&self.source);
 
         self.poll_task = Some(cx.spawn(async move |this, cx| {
-            let mut scheduled_at = poll_anchor;
-            let mut next_deadline = poll_anchor + POLL_INTERVAL;
+            let initial_now = cx.background_executor().now();
+            if first_poll_at > initial_now {
+                cx.background_executor()
+                    .timer(first_poll_at.saturating_duration_since(initial_now))
+                    .await;
+                let still_active = this
+                    .read_with(cx, |view, _| {
+                        view.state != AppState::Idle && view.poll_session_id == poll_session
+                    })
+                    .unwrap_or(false);
+                if !still_active {
+                    return;
+                }
+            }
+
+            let mut scheduled_at = first_poll_at;
+            let mut next_deadline = first_poll_at + poll_interval;
             loop {
                 let reader = Arc::clone(&source);
                 let bg_exec = cx.background_executor().clone();
@@ -1572,6 +1976,7 @@ impl Emberwake {
                         if view.state == AppState::Idle || view.poll_session_id != poll_session {
                             return false;
                         }
+                        view.last_poll_started_at = Some(sample_started_at);
                         view.apply_snapshot(snapshot, sample_started_at, poll_completed_at);
                         cx.notify();
                         true
@@ -1584,12 +1989,12 @@ impl Emberwake {
 
                 let now = cx.background_executor().now();
                 while next_deadline <= now {
-                    next_deadline += POLL_INTERVAL;
+                    next_deadline += poll_interval;
                 }
                 let wait = next_deadline.saturating_duration_since(now);
                 cx.background_executor().timer(wait).await;
                 scheduled_at = next_deadline;
-                next_deadline += POLL_INTERVAL;
+                next_deadline += poll_interval;
             }
         }));
     }
@@ -1639,13 +2044,14 @@ impl Emberwake {
             return;
         }
         self.state = AppState::Connected;
+        self.last_poll_started_at = None;
         self.live_bt_origin = None;
         self.live_ror_tracker.reset();
         println!(
             "Connection: On (polling {} @ {} 8N1 every {}s)",
             DEFAULT_PORT_NAME,
             BAUD_RATE,
-            POLL_INTERVAL.as_secs()
+            format_poll_interval_duration(self.poll_interval)
         );
         let now = cx.background_executor().now();
         self.start_polling(now, cx);
@@ -1661,6 +2067,7 @@ impl Emberwake {
         self.poll_session_id = self.poll_session_id.wrapping_add(1);
         self.roast_session_id = self.roast_session_id.wrapping_add(1);
         self.recording_started_at = None;
+        self.last_poll_started_at = None;
         self.poll_task = None;
         self.timer_task = None;
         self.latest = None;
@@ -1688,6 +2095,7 @@ impl Emberwake {
         let started_at = cx.background_executor().now();
         self.state = AppState::Recording;
         self.recording_started_at = Some(started_at);
+        self.last_poll_started_at = None;
         self.elapsed_secs = 0;
         self.charge_offset_secs = 0.0;
         self.sample_count = 0;
@@ -1700,7 +2108,7 @@ impl Emberwake {
             "Roast recording: started (saving & plotting {} @ {} 8N1 every {}s)",
             DEFAULT_PORT_NAME,
             BAUD_RATE,
-            POLL_INTERVAL.as_secs()
+            format_poll_interval_duration(self.poll_interval)
         );
 
         self.start_roast_timer(started_at, cx);
@@ -1786,7 +2194,7 @@ impl Emberwake {
             }
             AppState::Recording => {
                 let raw_elapsed_secs = self.recording_started_at.map_or_else(
-                    || self.sample_count as f64 * POLL_INTERVAL.as_secs_f64(),
+                    || self.sample_count as f64 * self.poll_interval.as_secs_f64(),
                     |started_at| {
                         sample_started_at
                             .saturating_duration_since(started_at)
@@ -1858,8 +2266,10 @@ impl Emberwake {
 
         let mut curr_time_secs = curr_time_secs;
         let dt_secs = curr_time_secs - prev_time_secs;
+        let max_drop_window_secs =
+            MAX_SUDDEN_DROP_WINDOW_SECS.max(self.poll_interval.as_secs_f64() * 2.5);
         let is_sudden_bt_drop = dt_secs > 0.0
-            && dt_secs <= MAX_SUDDEN_DROP_WINDOW_SECS
+            && dt_secs <= max_drop_window_secs
             && (prev_bt - curr_bt) >= SUDDEN_BT_DROP_THRESHOLD_C;
 
         // 1. Automatic 'Charge' detection when Bean Temperature drops suddenly.
@@ -2581,26 +2991,30 @@ impl Emberwake {
 
     fn render_right_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.state.label();
+        let interval_str = format_poll_interval_duration(self.poll_interval);
         let subtitle = match self.state {
-            AppState::Idle => format!(
-                "Click On to connect to {DEFAULT_PORT_NAME} and poll ET, BT, and Inlet every {} seconds",
-                POLL_INTERVAL.as_secs()
-            ),
+            AppState::Idle => {
+                let unit = if self.poll_interval == POLL_INTERVAL_1S {
+                    "second"
+                } else {
+                    "seconds"
+                };
+                format!(
+                    "Click On to connect to {DEFAULT_PORT_NAME} and poll ET, BT, and Inlet every {interval_str} {unit}"
+                )
+            }
             AppState::Connected => format!(
-                "Polling {DEFAULT_PORT_NAME} every {}s · Click Start to record, Reset to clear chart and timer, or Off to disconnect",
-                POLL_INTERVAL.as_secs()
+                "Polling {DEFAULT_PORT_NAME} every {interval_str}s · Click Start to record, Reset to clear chart and timer, or Off to disconnect"
             ),
             AppState::Recording => {
                 if self.sample_count > 0 {
                     format!(
-                        "Polling {DEFAULT_PORT_NAME} every {}s · {} samples saved and plotted",
-                        POLL_INTERVAL.as_secs(),
+                        "Polling {DEFAULT_PORT_NAME} every {interval_str}s · {} samples saved and plotted",
                         self.sample_count
                     )
                 } else {
                     format!(
-                        "Recording ET, BT, and Inlet from {DEFAULT_PORT_NAME} every {}s...",
-                        POLL_INTERVAL.as_secs()
+                        "Recording ET, BT, and Inlet from {DEFAULT_PORT_NAME} every {interval_str}s..."
                     )
                 }
             }
@@ -2752,6 +3166,12 @@ impl Render for Emberwake {
             .on_action(cx.listener(Self::on_open_axis_config))
             .on_action(cx.listener(Self::on_open_edit_events))
             .on_action(cx.listener(Self::on_open_phases_config))
+            .on_action(cx.listener(Self::on_set_poll_interval_1s))
+            .on_action(cx.listener(Self::on_set_poll_interval_2s))
+            .on_action(cx.listener(Self::on_set_poll_interval_3s))
+            .on_action(cx.listener(Self::on_set_poll_interval_5s))
+            .on_action(cx.listener(Self::on_set_poll_interval_10s))
+            .on_action(cx.listener(Self::on_open_polling_interval_config))
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -2806,8 +3226,12 @@ mod tests {
     use super::{
         AXIS_CONFIG_DIALOG_TITLE, AXIS_CONFIG_MENU_ITEM_LABEL, AppState, CONFIG_MENU_LABEL,
         EDIT_EVENTS_DIALOG_TITLE, EDIT_EVENTS_MENU_ITEM_LABEL, Emberwake,
-        PHASES_CONFIG_DIALOG_TITLE, PHASES_CONFIG_MENU_ITEM_LABEL, format_channel_subtitle,
-        format_temperature,
+        PHASES_CONFIG_DIALOG_TITLE, PHASES_CONFIG_MENU_ITEM_LABEL, POLL_INTERVAL_1S_MENU_ITEM_LABEL,
+        POLL_INTERVAL_2S_MENU_ITEM_LABEL, POLL_INTERVAL_3S_MENU_ITEM_LABEL,
+        POLL_INTERVAL_5S_MENU_ITEM_LABEL, POLL_INTERVAL_10S_MENU_ITEM_LABEL,
+        POLL_INTERVAL_CUSTOM_MENU_ITEM_LABEL, POLLING_INTERVAL_DIALOG_TITLE,
+        POLLING_INTERVAL_MENU_LABEL, format_channel_subtitle, format_poll_interval_duration,
+        format_temperature, parse_poll_interval_input,
     };
     use crate::chart::{
         ChartAxisConfig, PhasesConfig, RoastEvent, RoastEventPreset, RoastPhase, RoastSample,
@@ -2826,6 +3250,8 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use std::time::Duration;
+
+    const THREE_SEC_POLL: Duration = Duration::from_secs(3);
 
     struct ScriptedSource {
         snapshots: VecDeque<KapokSnapshot>,
@@ -2886,6 +3312,43 @@ mod tests {
             format_channel_subtitle(KapokChannel::Inlet, Some(&Err("No sensor".to_string()))),
             "No sensor"
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn parses_and_formats_polling_intervals() {
+        assert_eq!(POLL_INTERVAL, Duration::from_secs(2));
+        assert_eq!(format_poll_interval_duration(Duration::from_secs(1)), "1");
+        assert_eq!(format_poll_interval_duration(Duration::from_secs(2)), "2");
+        assert_eq!(
+            format_poll_interval_duration(Duration::from_millis(500)),
+            "0.5"
+        );
+        assert_eq!(
+            format_poll_interval_duration(Duration::from_millis(1500)),
+            "1.5"
+        );
+        assert_eq!(
+            format_poll_interval_duration(Duration::from_millis(750)),
+            "0.75"
+        );
+
+        assert_eq!(parse_poll_interval_input("2"), Ok(Duration::from_secs(2)));
+        assert_eq!(
+            parse_poll_interval_input("0.5"),
+            Ok(Duration::from_millis(500))
+        );
+        assert_eq!(
+            parse_poll_interval_input(" 1.5 "),
+            Ok(Duration::from_millis(1500))
+        );
+        assert_eq!(parse_poll_interval_input("60"), Ok(Duration::from_secs(60)));
+
+        assert!(parse_poll_interval_input("").is_err());
+        assert!(parse_poll_interval_input("abc").is_err());
+        assert!(parse_poll_interval_input("0").is_err());
+        assert!(parse_poll_interval_input("0.4").is_err());
+        assert!(parse_poll_interval_input("-2").is_err());
+        assert!(parse_poll_interval_input("60.1").is_err());
     }
 
     #[gpui_kit::test]
@@ -2954,9 +3417,10 @@ mod tests {
         let (handle, view) =
             mount_test_window(cx, size(win_width, win_height), Box::new(scripted));
 
-        // 1. App starts in 'Idle' state with 'On' button and no temperature polling.
+        // 1. App starts in 'Idle' state with 'On' button, default 2s polling interval, and no temperature polling.
         view.read_with(cx, |app, _| {
             assert_eq!(app.state, AppState::Idle);
+            assert_eq!(app.poll_interval, Duration::from_secs(2));
             assert!(app.samples.is_empty());
         });
         cx.update_window(handle.into(), |_, window, cx| {
@@ -3197,8 +3661,8 @@ mod tests {
         })
         .unwrap();
 
-        // 5. Before 3 seconds elapse (2.9s), no next poll occurs; at 3.0s, sample #2 is saved & plotted.
-        cx.executor().advance_clock(Duration::from_millis(2900));
+        // 5. Before 2 seconds elapse (1.9s), no next poll occurs; at 2.0s, sample #2 is saved & plotted.
+        cx.executor().advance_clock(Duration::from_millis(1900));
         cx.run_until_parked();
         assert_eq!(reads.load(Ordering::SeqCst), 4);
 
@@ -3222,12 +3686,12 @@ mod tests {
             );
             assert_eq!(
                 window.find("roast-chart-summary").value(),
-                Some("00:03 · 2 samples")
+                Some("00:02 · 2 samples")
             );
         })
         .unwrap();
 
-        // Another 3 seconds triggers sample #3 (including per-channel error isolation).
+        // Another 2 seconds triggers sample #3 (including per-channel error isolation).
         cx.executor().advance_clock(POLL_INTERVAL);
         cx.run_until_parked();
         assert_eq!(reads.load(Ordering::SeqCst), 6);
@@ -3252,7 +3716,7 @@ mod tests {
             );
             assert_eq!(
                 window.find("roast-chart-summary").value(),
-                Some("00:06 · 3 samples")
+                Some("00:04 · 3 samples")
             );
         })
         .unwrap();
@@ -3268,13 +3732,13 @@ mod tests {
                         inlet: Some(31.0),
                     },
                     RoastSample {
-                        elapsed_secs: 3.0,
+                        elapsed_secs: 2.0,
                         et: Some(165.4),
                         bt: Some(142.8),
                         inlet: Some(230.1),
                     },
                     RoastSample {
-                        elapsed_secs: 6.0,
+                        elapsed_secs: 4.0,
                         et: Some(205.0),
                         bt: Some(193.6),
                         inlet: None,
@@ -3323,7 +3787,7 @@ mod tests {
             // Chart summary and saved samples unchanged while in Connected state:
             assert_eq!(
                 window.find("roast-chart-summary").value(),
-                Some("00:06 · 3 samples")
+                Some("00:04 · 3 samples")
             );
 
             // 7. Click 'Off' in 'Connected' state -> returns to 'Idle', closes port, stops polling.
@@ -3786,8 +4250,11 @@ mod tests {
 
         let win_width = px(1024.);
         let win_height = px(680.);
-        let (handle, _view) =
+        let (handle, view) =
             mount_test_window(cx, size(win_width, win_height), Box::new(scripted));
+        view.update(cx, |app, cx| {
+            app.set_poll_interval(THREE_SEC_POLL, cx);
+        });
 
         // 1. Verify Roast Time sits on the right side strictly above all 3 temperature readings.
         cx.update_window(handle.into(), |_, window, cx| {
@@ -3859,7 +4326,7 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
 
         cx.update_window(handle.into(), |_, window, cx| {
@@ -3980,6 +4447,9 @@ mod tests {
         };
 
         let (handle, view) = mount_test_window(cx, size(px(1024.), px(680.)), Box::new(scripted));
+        view.update(cx, |app, cx| {
+            app.set_poll_interval(THREE_SEC_POLL, cx);
+        });
 
         // 1. On -> Start -> advance 5s (2 samples recorded, timer at 00:05) -> Stop (Connected).
         cx.update_window(handle.into(), |_, window, cx| {
@@ -4061,7 +4531,7 @@ mod tests {
         .unwrap();
 
         // Advancing 3s confirms Connected polling continues after Reset without plotting to chart.
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         assert_eq!(reads.load(Ordering::SeqCst), 4);
         cx.update_window(handle.into(), |_, window, cx| {
@@ -4147,6 +4617,9 @@ mod tests {
         let win_height = px(720.);
         let (handle, view) =
             mount_test_window(cx, size(win_width, win_height), Box::new(scripted));
+        view.update(cx, |app, cx| {
+            app.set_poll_interval(THREE_SEC_POLL, cx);
+        });
 
         // 1. Verify the bottom row of 7 roasting event buttons sits below the chart and right panel
         //    in the exact requested left-to-right order.
@@ -4214,7 +4687,7 @@ mod tests {
         cx.run_until_parked();
 
         // Advance 3s -> 00:03 (BT = 152.4 °C), click 'Dry End'.
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.click("event-btn-dry-end", cx);
@@ -4222,7 +4695,7 @@ mod tests {
         .unwrap();
 
         // Advance 3s -> 00:06 (BT = 196.8 °C), click '1st Crack'.
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.click("event-btn-1st-crack", cx);
@@ -4464,8 +4937,11 @@ mod tests {
 
         let win_width = px(1080.);
         let win_height = px(720.);
-        let (handle, _view) =
+        let (handle, view) =
             mount_test_window(cx, size(win_width, win_height), Box::new(scripted));
+        view.update(cx, |app, cx| {
+            app.set_poll_interval(THREE_SEC_POLL, cx);
+        });
 
         // 1. Verify layout: Roasting Phases panel sits on the right panel strictly below the
         //    temperature readings and above the roast controls, displaying Dry, Maillard, Develop.
@@ -4594,14 +5070,14 @@ mod tests {
         .unwrap();
 
         // 4. Advance 3s -> 00:06 (BT = 155.0 °C) -> Click Dry End, then advance 3s -> 00:09 (BT = 182.5 °C).
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.click("event-btn-dry-end", cx);
         })
         .unwrap();
 
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -4619,14 +5095,14 @@ mod tests {
         .unwrap();
 
         // 5. Advance 3s -> 00:12 (BT = 196.0 °C) -> Click 1st Crack, then advance 3s -> 00:15 (BT = 208.4 °C).
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.click("event-btn-1st-crack", cx);
         })
         .unwrap();
 
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -4649,7 +5125,7 @@ mod tests {
         .unwrap();
 
         // Advancing another 3s -> 00:18 (BT = 170.0 °C) preserves locked completed phases.
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -4735,6 +5211,9 @@ mod tests {
         };
 
         let (handle, view) = mount_test_window(cx, size(px(1080.), px(720.)), Box::new(scripted));
+        view.update(cx, |app, cx| {
+            app.set_poll_interval(THREE_SEC_POLL, cx);
+        });
 
         // 1. Connect and start recording pre-charge drum temperatures for 8 seconds (3 samples at 0s, 3s, 6s).
         cx.update_window(handle.into(), |_, window, cx| {
@@ -4749,9 +5228,9 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
 
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
@@ -4815,7 +5294,7 @@ mod tests {
         .unwrap();
 
         // 4. Advance 3s (raw 00:12 -> rebased 00:04): Sample #5 recorded at +4.0s, mark Dry End.
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.click("event-btn-dry-end", cx);
@@ -4923,6 +5402,9 @@ mod tests {
 
         let (handle, view) =
             mount_test_window(cx, size(px(1080.), px(720.)), Box::new(slow_source));
+        view.update(cx, |app, cx| {
+            app.set_poll_interval(THREE_SEC_POLL, cx);
+        });
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.click("on-button", cx);
@@ -5094,6 +5576,9 @@ mod tests {
         };
 
         let (handle, view) = mount_test_window(cx, size(px(1080.), px(720.)), Box::new(scripted));
+        view.update(cx, |app, cx| {
+            app.set_poll_interval(THREE_SEC_POLL, cx);
+        });
 
         // 1. Default PhasesConfig has all 3 auto-detectors enabled and target Dry End = 150.0 °C.
         view.read_with(cx, |app, _| {
@@ -5253,7 +5738,7 @@ mod tests {
 
         // Advance through preheat samples #2 (00:03, 158 °C) and #3 (00:06, 195 °C):
         // Crossing 155 °C during preheat before Charge must NOT auto-generate Dry End.
-        cx.executor().advance_clock(POLL_INTERVAL * 2);
+        cx.executor().advance_clock(THREE_SEC_POLL * 2);
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
             assert!(app.events.is_empty());
@@ -5262,7 +5747,7 @@ mod tests {
         // 5. Advance 3s -> sample #4 (BT drops suddenly 195.0 -> 165.0 °C):
         //    - Auto-generates 'Charge' at (00:00, 195.0 °C) and rebases pre-charge samples to [-6.0, -3.0]
         //    - Must NOT auto-generate 'Drop' because '1st Crack' has not been generated yet!
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
             assert_eq!(app.events, vec![RoastEvent::new("Charge", 0.0, 195.0)]);
@@ -5280,7 +5765,7 @@ mod tests {
         // 6. Advance through sample #5 (140 °C), #6 (105 °C), and #7 (151.0 °C < 155.0 °C):
         //    - Rising from 105.0 -> 151.0 °C auto-generates 'Turning Point' at (00:09, 105.0 °C)!
         //    - Dry End still NOT generated at 151.0 °C because custom target is 155 °C.
-        cx.executor().advance_clock(POLL_INTERVAL * 3);
+        cx.executor().advance_clock(THREE_SEC_POLL * 3);
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
             assert_eq!(
@@ -5294,7 +5779,7 @@ mod tests {
 
         // 7. Advance 3s -> sample #8 (rebased 00:15, BT = 156.2 °C >= 155.0 °C):
         //    Auto-generates 'Dry End' at (00:15, 156.2 °C)!
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
             assert_eq!(
@@ -5317,14 +5802,14 @@ mod tests {
         // 8. Advance 3s -> sample #9 (rebased 00:18, BT = 196.4 °C), mark '1st Crack',
         //    then advance through sample #10 (00:21, 208.0 °C), sample #11 (00:24, sudden drop to 170.0 °C),
         //    and sample #12 (00:27, cooldown 135.0 °C).
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.click("event-btn-1st-crack", cx);
         })
         .unwrap();
 
-        cx.executor().advance_clock(POLL_INTERVAL * 3);
+        cx.executor().advance_clock(THREE_SEC_POLL * 3);
         cx.run_until_parked();
 
         view.read_with(cx, |app, _| {
@@ -5438,6 +5923,9 @@ mod tests {
         let win_height = px(720.);
         let (handle, view) =
             mount_test_window(cx, size(win_width, win_height), Box::new(scripted));
+        view.update(cx, |app, cx| {
+            app.set_poll_interval(THREE_SEC_POLL, cx);
+        });
 
         // 1. Verify layout:
         //    - Right Y-axis RoR header & RoR legend item appear on the chart panel
@@ -5540,7 +6028,7 @@ mod tests {
         })
         .unwrap();
 
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -5561,7 +6049,7 @@ mod tests {
         .unwrap();
 
         // Sample #2 @ 00:03 (BT 190.0 -> 189.1 °C = -18.0 °C/min).
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -5570,7 +6058,7 @@ mod tests {
         .unwrap();
 
         // Sample #3 @ 00:06 (BT 190.0 -> 189.1 -> 190.3 °C causally smoothed = -13.3 °C/min; ET timeout ignored).
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -5579,7 +6067,7 @@ mod tests {
         .unwrap();
 
         // Sample #4 @ 00:09 (BT -> 191.2 °C causally smoothed = -8.2 °C/min) + hover chart canvas.
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -5589,7 +6077,7 @@ mod tests {
         .unwrap();
 
         // Sample #5 @ 00:12 (BT sensor error) -> "--.- °C/min" + error subtitle.
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -5599,7 +6087,7 @@ mod tests {
         .unwrap();
 
         // Sample #6 @ 00:15 (1st sample after BT recovery) -> "--.- °C/min", subtitle restored.
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -5609,7 +6097,7 @@ mod tests {
         .unwrap();
 
         // Sample #7 @ 00:18 (BT 193.0 -> 193.6 °C = +12.0 °C/min) -> resumes second RoR curve segment.
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -5735,6 +6223,7 @@ mod tests {
 
         // Disable all 3 Phases... checkboxes to verify Turning Point still auto-generates after manual Charge.
         view.update(cx, |app, cx| {
+            app.set_poll_interval(THREE_SEC_POLL, cx);
             app.set_phases_config(
                 PhasesConfig {
                     auto_charge: false,
@@ -5759,7 +6248,7 @@ mod tests {
         cx.run_until_parked();
 
         // 1. Pre-charge dip (190.0 -> 188.5) and rise (188.5 -> 192.0) before Charge must NOT generate Turning Point.
-        cx.executor().advance_clock(POLL_INTERVAL * 2);
+        cx.executor().advance_clock(THREE_SEC_POLL * 2);
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
             assert!(app.events.is_empty());
@@ -5774,7 +6263,7 @@ mod tests {
 
         // 3. Advance through post-charge decline (00:03 -> 145.0 °C, 00:06 -> 98.4 °C) and flat bottom (00:09 -> 98.4 °C):
         //    Turning Point must NOT fire while BT is still declining or flat, and chart draws NO RoR curve yet.
-        cx.executor().advance_clock(POLL_INTERVAL * 3);
+        cx.executor().advance_clock(THREE_SEC_POLL * 3);
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
             assert_eq!(app.events, vec![RoastEvent::new("Charge", 0.0, 192.0)]);
@@ -5784,7 +6273,7 @@ mod tests {
         // 4. Advance 3s -> 00:12 (BT rises from 98.4 °C to 101.2 °C):
         //    Auto-generates 'Turning Point' at the trough (00:06, 98.4 °C) and begins plotting
         //    the smoothed RoR curve strictly after Turning Point (00:09, 00:12)!
-        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.executor().advance_clock(THREE_SEC_POLL);
         cx.run_until_parked();
         let mut snapshot_at_12s = Vec::new();
         let mut expected_ror_at_12s = String::new();
@@ -5826,7 +6315,7 @@ mod tests {
         //    previously plotted RoR points do NOT jump retroactively as new samples arrive,
         //    and ror-card continues matching the latest smoothed RoR value on the roast chart
         //    (including immediately after clicking Stop).
-        cx.executor().advance_clock(POLL_INTERVAL * 2);
+        cx.executor().advance_clock(THREE_SEC_POLL * 2);
         cx.run_until_parked();
         let mut expected_ror_at_18s = String::new();
         view.read_with(cx, |app, _| {
@@ -5857,5 +6346,280 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn polling_interval_menu_items_and_custom_dialog_update_live_polling_and_default_to_2s(
+        cx: &mut TestAppContext,
+    ) {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let scripted = ScriptedSource {
+            snapshots: VecDeque::new(),
+            reads: Arc::clone(&reads),
+            closes: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let (handle, view) = mount_test_window(cx, size(px(1080.), px(720.)), Box::new(scripted));
+
+        // 1. Default polling interval is 2 seconds ("2 Seconds" checked in Config -> Polling Interval).
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.poll_interval, Duration::from_secs(2));
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("roast-subtitle").value(),
+                Some("Click On to connect to COM3 and poll ET, BT, and Inlet every 2 seconds")
+            );
+
+            window.within("menu-bar").click("menu", cx);
+            let submenu_item = window.find_by_label(POLLING_INTERVAL_MENU_LABEL);
+            assert!(submenu_item.visible());
+            assert_eq!(submenu_item.role(), Some(Role::MenuItem));
+
+            window.hover(3usize, cx);
+            window.render_frame(cx);
+
+            assert_eq!(
+                window
+                    .within("submenu")
+                    .find_by_label(POLL_INTERVAL_1S_MENU_ITEM_LABEL)
+                    .checked(),
+                None
+            );
+            assert_eq!(
+                window
+                    .within("submenu")
+                    .find_by_label(POLL_INTERVAL_2S_MENU_ITEM_LABEL)
+                    .checked(),
+                Some(true)
+            );
+            assert_eq!(
+                window
+                    .within("submenu")
+                    .find_by_label(POLL_INTERVAL_3S_MENU_ITEM_LABEL)
+                    .checked(),
+                None
+            );
+            assert_eq!(
+                window
+                    .within("submenu")
+                    .find_by_label(POLL_INTERVAL_5S_MENU_ITEM_LABEL)
+                    .checked(),
+                None
+            );
+            assert_eq!(
+                window
+                    .within("submenu")
+                    .find_by_label(POLL_INTERVAL_10S_MENU_ITEM_LABEL)
+                    .checked(),
+                None
+            );
+            assert_eq!(
+                window
+                    .within("submenu")
+                    .find_by_label(POLL_INTERVAL_CUSTOM_MENU_ITEM_LABEL)
+                    .checked(),
+                None
+            );
+
+            // 2. Select preset menu item "5 Seconds".
+            window.within("submenu").click(3usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.poll_interval, Duration::from_secs(5));
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("roast-subtitle").value(),
+                Some("Click On to connect to COM3 and poll ET, BT, and Inlet every 5 seconds")
+            );
+
+            // Re-open submenu -> "5 Seconds" is now checked, "2 Seconds" unchecked; select "1 Second".
+            window.within("menu-bar").click("menu", cx);
+            window.hover(3usize, cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .within("submenu")
+                    .find_by_label(POLL_INTERVAL_2S_MENU_ITEM_LABEL)
+                    .checked(),
+                None
+            );
+            assert_eq!(
+                window
+                    .within("submenu")
+                    .find_by_label(POLL_INTERVAL_5S_MENU_ITEM_LABEL)
+                    .checked(),
+                Some(true)
+            );
+            window.within("submenu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.poll_interval, Duration::from_secs(1));
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("roast-subtitle").value(),
+                Some("Click On to connect to COM3 and poll ET, BT, and Inlet every 1 second")
+            );
+
+            // 3. Connect and start recording at 1s cadence.
+            window.click("on-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("start-button", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(reads.load(Ordering::SeqCst), 2); // 1 Connected + 1 Recording @ 0.0s
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(reads.load(Ordering::SeqCst), 3); // Sample #2 @ 1.0s
+
+        // 4. While actively recording at t = 1.0s, open Config -> Polling Interval -> Custom...
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.within("menu-bar").click("menu", cx);
+            window.hover(3usize, cx);
+            window.render_frame(cx);
+            window.within("submenu").click(6usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            let dialog = window.find_by_label(POLLING_INTERVAL_DIALOG_TITLE);
+            assert_eq!(dialog.role(), Some(Role::Dialog));
+            assert!(window.find("polling-interval-panel").visible());
+            assert_eq!(
+                window
+                    .within("polling-interval-field")
+                    .find("input-state")
+                    .value(),
+                Some("1")
+            );
+
+            // Out-of-range interval (< 0.5s) reports validation error and keeps dialog open.
+            replace_field_text(window, "polling-interval-field", "0.2", cx);
+            window.click("polling-interval-apply", cx);
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(
+                window.find("polling-interval-error").value(),
+                Some("Polling interval must be between 0.5 and 60 seconds.")
+            );
+
+            // Apply custom 1.5s interval while recording.
+            replace_field_text(window, "polling-interval-field", "1.5", cx);
+            assert!(window.try_find("polling-interval-error").is_none());
+            window.click("polling-interval-apply", cx);
+            assert!(!window.has_active_dialog(cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.poll_interval, Duration::from_millis(1500));
+            assert_eq!(app.samples.len(), 2);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("roast-subtitle").value(),
+                Some("Polling COM3 every 1.5s · 2 samples saved and plotted")
+            );
+        })
+        .unwrap();
+
+        // Next poll is rescheduled to 1.0s + 1.5s = 2.5s (no poll at 2.4s, polls at 2.5s and 4.0s).
+        cx.executor().advance_clock(Duration::from_millis(1400));
+        cx.run_until_parked();
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
+
+        cx.executor().advance_clock(Duration::from_millis(1500));
+        cx.run_until_parked();
+        assert_eq!(reads.load(Ordering::SeqCst), 5);
+
+        view.read_with(cx, |app, _| {
+            let times: Vec<f64> = app.samples.iter().map(|s| s.elapsed_secs).collect();
+            assert_eq!(times, vec![0.0, 1.0, 2.5, 4.0]);
+        });
+
+        // 5. Verify "Custom..." is checked in the submenu, then open Custom... -> Reset Defaults -> Apply restores 2s.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.within("menu-bar").click("menu", cx);
+            window.hover(3usize, cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .within("submenu")
+                    .find_by_label(POLL_INTERVAL_CUSTOM_MENU_ITEM_LABEL)
+                    .checked(),
+                Some(true)
+            );
+            assert_eq!(
+                window
+                    .within("submenu")
+                    .find_by_label(POLL_INTERVAL_2S_MENU_ITEM_LABEL)
+                    .checked(),
+                None
+            );
+            window.within("submenu").click(6usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .within("polling-interval-field")
+                    .find("input-state")
+                    .value(),
+                Some("1.5")
+            );
+            window.click("polling-interval-reset", cx);
+            assert_eq!(
+                window
+                    .within("polling-interval-field")
+                    .find("input-state")
+                    .value(),
+                Some("2")
+            );
+            window.click("polling-interval-apply", cx);
+            assert!(!window.has_active_dialog(cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.poll_interval, Duration::from_secs(2));
+        });
+
+        // Rescheduled to 4.0s + 2.0s = 6.0s.
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(reads.load(Ordering::SeqCst), 6);
+        view.read_with(cx, |app, _| {
+            let times: Vec<f64> = app.samples.iter().map(|s| s.elapsed_secs).collect();
+            assert_eq!(times, vec![0.0, 1.0, 2.5, 4.0, 6.0]);
+        });
     }
 }
