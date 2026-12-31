@@ -22,12 +22,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::chart::{
-    ChartAxisConfig, MAX_SUDDEN_DROP_WINDOW_SECS, PhasesConfig, RoastEvent, RoastEventPreset,
-    RoastPhase, RoastPhaseMetrics, RoastProfilePlot, RoastSample, SUDDEN_BT_DROP_THRESHOLD_C,
-    TURNING_POINT_EVENT_NAME, compute_bt_ror_c_per_min, compute_roast_phases, detect_turning_point,
-    event_accent, find_preset_event, format_event_temp_value, format_minutes_value,
-    format_phase_percentage, format_phase_temp_diff, format_phase_time, format_roast_time,
-    format_ror, format_temp_value, latest_bt_ror, parse_roast_time_input, phase_accent, ror_accent,
+    ChartAxisConfig, LiveBtRorTracker, MAX_SUDDEN_DROP_WINDOW_SECS, PhasesConfig, RoastEvent,
+    RoastEventPreset, RoastPhase, RoastPhaseMetrics, RoastProfilePlot, RoastSample,
+    SUDDEN_BT_DROP_THRESHOLD_C, TURNING_POINT_EVENT_NAME, compute_roast_phases,
+    detect_turning_point, event_accent, find_preset_event, format_event_temp_value,
+    format_minutes_value, format_phase_percentage, format_phase_temp_diff, format_phase_time,
+    format_roast_time, format_ror, format_temp_value, latest_smoothed_bt_ror,
+    parse_roast_time_input, phase_accent, ror_accent,
 };
 use crate::kapok::{
     BAUD_RATE, DEFAULT_PORT_NAME, KapokChannel, KapokSerialReader, KapokSnapshot, POLL_INTERVAL,
@@ -1067,8 +1068,8 @@ struct Emberwake {
     charge_offset_secs: f64,
     sample_count: u64,
     latest: Option<KapokSnapshot>,
-    prev_live_bt_poll: Option<(Instant, f64)>,
-    latest_live_bt_ror: Option<f64>,
+    live_bt_origin: Option<Instant>,
+    live_ror_tracker: LiveBtRorTracker,
     samples: Vec<RoastSample>,
     events: Vec<RoastEvent>,
     source: Arc<Mutex<Box<dyn TemperatureSource>>>,
@@ -1106,8 +1107,8 @@ impl Emberwake {
             charge_offset_secs: 0.0,
             sample_count: 0,
             latest: None,
-            prev_live_bt_poll: None,
-            latest_live_bt_ror: None,
+            live_bt_origin: None,
+            live_ror_tracker: LiveBtRorTracker::default(),
             samples: Vec::new(),
             events: Vec::new(),
             source: Arc::new(Mutex::new(source)),
@@ -1638,8 +1639,8 @@ impl Emberwake {
             return;
         }
         self.state = AppState::Connected;
-        self.prev_live_bt_poll = None;
-        self.latest_live_bt_ror = None;
+        self.live_bt_origin = None;
+        self.live_ror_tracker.reset();
         println!(
             "Connection: On (polling {} @ {} 8N1 every {}s)",
             DEFAULT_PORT_NAME,
@@ -1663,8 +1664,8 @@ impl Emberwake {
         self.poll_task = None;
         self.timer_task = None;
         self.latest = None;
-        self.prev_live_bt_poll = None;
-        self.latest_live_bt_ror = None;
+        self.live_bt_origin = None;
+        self.live_ror_tracker.reset();
 
         let source = Arc::clone(&self.source);
         cx.background_executor()
@@ -1690,8 +1691,8 @@ impl Emberwake {
         self.elapsed_secs = 0;
         self.charge_offset_secs = 0.0;
         self.sample_count = 0;
-        self.prev_live_bt_poll = None;
-        self.latest_live_bt_ror = None;
+        self.live_bt_origin = Some(started_at);
+        self.live_ror_tracker.reset();
         self.samples.clear();
         self.events.clear();
 
@@ -1712,6 +1713,11 @@ impl Emberwake {
         if self.state != AppState::Recording {
             return;
         }
+        self.live_ror_tracker.sync_from_recording(
+            &self.samples,
+            &self.events,
+            self.charge_offset_secs,
+        );
         self.state = AppState::Connected;
         self.roast_session_id = self.roast_session_id.wrapping_add(1);
         self.recording_started_at = None;
@@ -1738,28 +1744,24 @@ impl Emberwake {
     }
 
     fn update_live_bt_ror(&mut self, snapshot: &KapokSnapshot, sample_started_at: Instant) {
-        match snapshot.bt.as_ref().ok().copied().filter(|v| v.is_finite()) {
-            Some(bt) => {
-                self.latest_live_bt_ror = self.prev_live_bt_poll.and_then(|(prev_at, prev_bt)| {
-                    let dt_secs = sample_started_at
-                        .checked_duration_since(prev_at)
-                        .map(|d| d.as_secs_f64())?;
-                    compute_bt_ror_c_per_min(prev_bt, bt, dt_secs)
-                });
-                self.prev_live_bt_poll = Some((sample_started_at, bt));
-            }
-            None => {
-                self.prev_live_bt_poll = None;
-                self.latest_live_bt_ror = None;
-            }
-        }
+        let bt_opt = snapshot.bt.as_ref().ok().copied().filter(|v| v.is_finite());
+        let Some(bt) = bt_opt else {
+            self.live_bt_origin = None;
+            self.live_ror_tracker.reset();
+            return;
+        };
+        let origin = *self.live_bt_origin.get_or_insert(sample_started_at);
+        let elapsed_secs = sample_started_at
+            .saturating_duration_since(origin)
+            .as_secs_f64();
+        self.live_ror_tracker.push_poll(elapsed_secs, Some(bt));
     }
 
     fn current_bt_ror_c_per_min(&self) -> Option<f64> {
         match self.state {
             AppState::Idle => None,
-            AppState::Connected => self.latest_live_bt_ror,
-            AppState::Recording => latest_bt_ror(&self.samples),
+            AppState::Connected => self.live_ror_tracker.latest_ror(),
+            AppState::Recording => latest_smoothed_bt_ror(&self.samples, &self.events),
         }
     }
 
@@ -1778,7 +1780,7 @@ impl Emberwake {
                     format_temperature(Some(&snapshot.et)),
                     format_temperature(Some(&snapshot.bt)),
                     format_temperature(Some(&snapshot.inlet)),
-                    format_ror(self.latest_live_bt_ror),
+                    format_ror(self.live_ror_tracker.latest_ror()),
                 );
                 self.latest = Some(snapshot);
             }
@@ -1805,18 +1807,18 @@ impl Emberwake {
                     Self::normalize_zero(raw_elapsed_secs - self.charge_offset_secs);
                 self.samples
                     .push(RoastSample::from_snapshot(roast_elapsed_secs, &snapshot));
-                self.update_live_bt_ror(&snapshot, sample_started_at);
+                self.latest = Some(snapshot);
+                self.detect_auto_events();
+                let smoothed_ror = latest_smoothed_bt_ror(&self.samples, &self.events);
                 println!(
                     "Sample #{} ({}): ET={}, BT={}, Inlet={}, RoR={}",
                     self.sample_count,
-                    format_roast_time(roast_elapsed_secs),
-                    format_temperature(Some(&snapshot.et)),
-                    format_temperature(Some(&snapshot.bt)),
-                    format_temperature(Some(&snapshot.inlet)),
-                    format_ror(latest_bt_ror(&self.samples)),
+                    format_roast_time(self.samples.last().map_or(roast_elapsed_secs, |s| s.elapsed_secs)),
+                    format_temperature(self.latest.as_ref().map(|s| &s.et)),
+                    format_temperature(self.latest.as_ref().map(|s| &s.bt)),
+                    format_temperature(self.latest.as_ref().map(|s| &s.inlet)),
+                    format_ror(smoothed_ror),
                 );
-                self.latest = Some(snapshot);
-                self.detect_auto_events();
             }
         }
     }
@@ -5567,21 +5569,21 @@ mod tests {
         })
         .unwrap();
 
-        // Sample #3 @ 00:06 (BT 189.1 -> 190.3 °C = +24.0 °C/min; ET timeout ignored).
+        // Sample #3 @ 00:06 (BT 190.0 -> 189.1 -> 190.3 °C causally smoothed = -13.3 °C/min; ET timeout ignored).
         cx.executor().advance_clock(POLL_INTERVAL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(window.find("ror-value").value(), Some("24.0 °C/min"));
+            assert_eq!(window.find("ror-value").value(), Some("-13.3 °C/min"));
         })
         .unwrap();
 
-        // Sample #4 @ 00:09 (BT 190.3 -> 191.2 °C = +18.0 °C/min) + hover chart canvas.
+        // Sample #4 @ 00:09 (BT -> 191.2 °C causally smoothed = -8.2 °C/min) + hover chart canvas.
         cx.executor().advance_clock(POLL_INTERVAL);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(window.find("ror-value").value(), Some("18.0 °C/min"));
+            assert_eq!(window.find("ror-value").value(), Some("-8.2 °C/min"));
             window.hover("roast-chart-canvas", cx);
         })
         .unwrap();
@@ -5785,6 +5787,7 @@ mod tests {
         cx.executor().advance_clock(POLL_INTERVAL);
         cx.run_until_parked();
         let mut snapshot_at_12s = Vec::new();
+        let mut expected_ror_at_12s = String::new();
         view.read_with(cx, |app, _| {
             assert_eq!(
                 app.events,
@@ -5801,6 +5804,7 @@ mod tests {
             assert!((plotted[0][1].0 - 12.0).abs() < 1e-6);
             assert!(plotted[0][1].1 > 5.0 && plotted[0][1].1 < 8.0);
             snapshot_at_12s = plotted[0].clone();
+            expected_ror_at_12s = crate::chart::format_ror(Some(plotted[0][1].1));
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -5808,15 +5812,23 @@ mod tests {
                 window.find("roast-chart-events-summary").value(),
                 Some("2 events")
             );
-            assert_eq!(window.find("ror-value").value(), Some("56.0 °C/min"));
+            // ror-card displays the exact smoothed RoR value plotted in the roast chart ("6.3 °C/min").
+            assert_eq!(expected_ror_at_12s, "6.3 °C/min");
+            assert_eq!(
+                window.find("ror-value").value(),
+                Some(expected_ror_at_12s.as_str())
+            );
             window.hover("roast-chart-canvas", cx);
         })
         .unwrap();
 
         // 5. Subsequent minor dip-and-rise later in the roast does NOT overwrite or duplicate Turning Point,
-        //    AND previously plotted RoR points do NOT jump retroactively as new samples arrive.
+        //    previously plotted RoR points do NOT jump retroactively as new samples arrive,
+        //    and ror-card continues matching the latest smoothed RoR value on the roast chart
+        //    (including immediately after clicking Stop).
         cx.executor().advance_clock(POLL_INTERVAL * 2);
         cx.run_until_parked();
+        let mut expected_ror_at_18s = String::new();
         view.read_with(cx, |app, _| {
             assert_eq!(
                 app.events,
@@ -5829,6 +5841,21 @@ mod tests {
             assert_eq!(plotted.len(), 1);
             assert_eq!(plotted[0].len(), 4);
             assert_eq!(&plotted[0][..2], &snapshot_at_12s[..]);
+            expected_ror_at_18s = crate::chart::format_ror(Some(plotted[0][3].1));
         });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("ror-value").value(),
+                Some(expected_ror_at_18s.as_str())
+            );
+            window.click("stop-button", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("ror-value").value(),
+                Some(expected_ror_at_18s.as_str())
+            );
+        })
+        .unwrap();
     }
 }
