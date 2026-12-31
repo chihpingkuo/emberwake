@@ -11,8 +11,17 @@ pub const DEFAULT_PORT_NAME: &str = "COM3";
 /// Serial parameters from `doc/kapok_501_modbus_specs.txt`: 9600, 8, N, 1.
 pub const BAUD_RATE: u32 = 9600;
 
-/// Polling cadence in the `Connected` and `Recording` states.
-pub const POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Default polling cadence in the `Connected` and `Recording` states (2 seconds).
+pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Default polling cadence in seconds.
+pub const DEFAULT_POLL_INTERVAL_SECS: f64 = 2.0;
+
+/// Minimum supported customizable polling interval in seconds.
+pub const MIN_POLL_INTERVAL_SECS: f64 = 0.5;
+
+/// Maximum supported customizable polling interval in seconds.
+pub const MAX_POLL_INTERVAL_SECS: f64 = 60.0;
 
 /// Modbus function code 03H: Read Holding Registers.
 pub const FUNCTION_READ_HOLDING_REGISTERS: u8 = 0x03;
@@ -31,7 +40,7 @@ pub const SLAVE_ID_ET: u8 = 1;
 pub const SLAVE_ID_BT: u8 = 2;
 pub const SLAVE_ID_INLET: u8 = 3;
 
-/// Hard deadline per Modbus slave query (fits 3 queries well inside 3 seconds).
+/// Hard deadline per Modbus slave query (fits 3 queries well inside 2 seconds).
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Read slice timeout on the underlying OS serial port so deadlines stay exact.

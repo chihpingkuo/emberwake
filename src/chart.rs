@@ -26,10 +26,23 @@ pub(crate) const DEFAULT_DRY_END_TARGET_C: f64 = 150.0;
 pub(crate) const MIN_DRY_END_TARGET_C: f64 = 0.1;
 pub(crate) const MAX_DRY_END_TARGET_C: f64 = 500.0;
 
-/// Minimum sudden Bean Temperature drop (°C) across 1–2 poll intervals to auto-detect `Charge` or `Drop`.
+/// Minimum Bean Temperature drop (°C) from the recent local peak to auto-detect `Charge`.
 pub(crate) const SUDDEN_BT_DROP_THRESHOLD_C: f64 = 3.0;
-/// Maximum time span (seconds) between consecutive valid BT samples to qualify as a sudden drop.
-pub(crate) const MAX_SUDDEN_DROP_WINDOW_SECS: f64 = 7.5;
+/// Lookback time window (seconds) across multiple samples for automatic `Charge` detection.
+pub(crate) const AUTO_CHARGE_DROP_WINDOW_SECS: f64 = 10.0;
+
+/// Minimum Bean Temperature drop (°C) from the recent post-`1st Crack` peak to auto-detect `Drop`.
+pub(crate) const AUTO_DROP_BT_THRESHOLD_C: f64 = 2.5;
+/// Lookback time window (seconds) across multiple samples for automatic `Drop` detection.
+pub(crate) const AUTO_DROP_WINDOW_SECS: f64 = 16.0;
+
+/// Maximum time gap (seconds) between two adjacent valid BT samples in a drop sequence
+/// before treating the gap as a sensor dropout discontinuity (scales with `poll_interval`).
+const MAX_SUDDEN_DROP_STEP_GAP_SECS: f64 = 7.5;
+
+/// Small upward bounce tolerance (°C) while scanning a downward BT drop so `0.1–0.2 °C`
+/// thermocouple quantization noise does not split a continuous cooling slope.
+const DROP_DESCENT_NOISE_TOLERANCE_C: f64 = 0.3;
 
 /// Canonical roast event name auto-generated when post-Charge Bean Temperature stops declining and starts rising.
 pub(crate) const TURNING_POINT_EVENT_NAME: &str = "Turning Point";
@@ -429,6 +442,122 @@ pub(crate) fn detect_turning_point(
     }
 
     None
+}
+
+/// Pre-drop Bean Temperature peak identified by [`detect_sudden_bt_drop`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SuddenBtDrop {
+    pub peak_time_secs: f64,
+    pub peak_bt_c: f64,
+}
+
+/// Detects a sudden Bean Temperature drop ending at the latest sample in `samples`,
+/// accumulating temperature loss across multiple consecutive samples within `base_window_secs`
+/// (scaled up for long `poll_interval_secs`) so detection works reliably at `2s`, `1s`, `0.5s`,
+/// `3s`, and custom polling intervals even when each individual sample step drops by `< 3.0 °C`.
+///
+/// When `after_event` is provided (e.g. `1st Crack` for `Drop` detection), only temperature
+/// drops occurring at or after `after_event.time_secs` are considered, returning the exact
+/// pre-drop local peak `(peak_time_secs, peak_bt_c)` where the discharge descent began.
+pub(crate) fn detect_sudden_bt_drop(
+    samples: &[RoastSample],
+    poll_interval_secs: f64,
+    base_window_secs: f64,
+    threshold_c: f64,
+    after_event: Option<&RoastEvent>,
+) -> Option<SuddenBtDrop> {
+    let (curr_idx, curr_sample) = samples.iter().enumerate().next_back()?;
+    let curr_time_secs = curr_sample.elapsed_secs;
+    let curr_bt = curr_sample.bt.filter(|v| v.is_finite())?;
+    if !curr_time_secs.is_finite() {
+        return None;
+    }
+
+    if let Some(ev) = after_event
+        && (!ev.time_secs.is_finite()
+            || !ev.temperature_c.is_finite()
+            || curr_time_secs <= ev.time_secs)
+    {
+        return None;
+    }
+
+    let step_poll_secs = if poll_interval_secs.is_finite() && poll_interval_secs > 0.0 {
+        poll_interval_secs
+    } else {
+        2.0
+    };
+    let max_window_secs = base_window_secs.max(step_poll_secs * 2.5);
+    let max_step_gap_secs = MAX_SUDDEN_DROP_STEP_GAP_SECS.max(step_poll_secs * 2.5);
+
+    let mut saw_immediate_prev = false;
+    let mut peak: Option<(f64, f64)> = None;
+    let mut next_later_time = curr_time_secs;
+
+    for sample in samples[..curr_idx].iter().rev() {
+        if !sample.elapsed_secs.is_finite() {
+            continue;
+        }
+        let Some(bt) = sample.bt.filter(|v| v.is_finite()) else {
+            continue;
+        };
+        let t = sample.elapsed_secs;
+        if t >= next_later_time {
+            continue;
+        }
+        if next_later_time - t > max_step_gap_secs || curr_time_secs - t > max_window_secs {
+            break;
+        }
+        if let Some(ev) = after_event
+            && t < ev.time_secs
+        {
+            break;
+        }
+
+        if !saw_immediate_prev {
+            if curr_bt >= bt {
+                return None;
+            }
+            saw_immediate_prev = true;
+            peak = Some((t, bt));
+        } else if let Some((_, peak_bt)) = peak {
+            // Stop walking backward once we cross onto an earlier rising slope where BT was
+            // more than quantization noise below the peak already found.
+            if bt + DROP_DESCENT_NOISE_TOLERANCE_C < peak_bt {
+                break;
+            }
+            if bt > peak_bt {
+                peak = Some((t, bt));
+            }
+        }
+
+        next_later_time = t;
+    }
+
+    // If `after_event` (e.g. `1st Crack`) was marked between polls within the active window,
+    // allow the event itself to serve as the start-of-drop anchor without counting any drop
+    // prior to `after_event`.
+    if let Some(ev) = after_event
+        && ev.time_secs < next_later_time
+        && next_later_time - ev.time_secs <= max_step_gap_secs
+        && curr_time_secs - ev.time_secs <= max_window_secs
+    {
+        if !saw_immediate_prev {
+            if curr_bt < ev.temperature_c {
+                peak = Some((ev.time_secs, ev.temperature_c));
+            }
+        } else if let Some((_, peak_bt)) = peak
+            && ev.temperature_c + DROP_DESCENT_NOISE_TOLERANCE_C >= peak_bt
+            && ev.temperature_c > peak_bt
+        {
+            peak = Some((ev.time_secs, ev.temperature_c));
+        }
+    }
+
+    let (peak_time_secs, peak_bt_c) = peak?;
+    ((peak_bt_c - curr_bt) >= threshold_c).then_some(SuddenBtDrop {
+        peak_time_secs,
+        peak_bt_c,
+    })
 }
 
 /// User-configurable X-axis (roast time in minutes), left Y-axis (temperature in °C),
@@ -2686,6 +2815,152 @@ mod tests {
         assert!(
             smooth_roughness * 25.0 < raw_roughness,
             "expected >25x roughness reduction on live noisy BT stream, got raw={raw_roughness:.3}, smooth={smooth_roughness:.3}"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn detects_sudden_bt_drop_across_multiple_2s_and_subsecond_samples_and_identifies_true_peak() {
+        let sample = |elapsed_secs: f64, bt: Option<f64>| RoastSample {
+            elapsed_secs,
+            et: Some(220.0),
+            bt,
+            inlet: Some(270.0),
+        };
+        let first_crack = RoastEvent::new("1st Crack", 480.0, 196.0);
+
+        // 1. Realistic 2-second-polled Kapok 501 discharge after 1st Crack:
+        //    BT rises during Develop to a 208.0 °C peak at 540s, then rolls over gradually
+        //    (-0.4 °C, -0.8 °C, -1.1 °C, -1.2 °C per 2s step — every single step < 1.5 °C!).
+        let gradual_2s = vec![
+            sample(534.0, Some(207.1)),
+            sample(536.0, Some(207.5)),
+            sample(538.0, Some(207.8)),
+            sample(540.0, Some(208.0)), // True Drop peak!
+            sample(542.0, Some(207.6)), // -0.4 °C (cum -0.4)
+            sample(544.0, Some(206.8)), // -0.8 °C (cum -1.2)
+            sample(546.0, Some(205.7)), // -1.1 °C (cum -2.3 < 2.5 -> not yet)
+            sample(548.0, Some(204.5)), // -1.2 °C (cum -3.5 >= 2.5 -> triggers Drop @ 540s, 208.0 °C!)
+        ];
+        assert_eq!(
+            detect_sudden_bt_drop(
+                &gradual_2s[..7],
+                2.0,
+                AUTO_DROP_WINDOW_SECS,
+                AUTO_DROP_BT_THRESHOLD_C,
+                Some(&first_crack),
+            ),
+            None
+        );
+        assert_eq!(
+            detect_sudden_bt_drop(
+                &gradual_2s,
+                2.0,
+                AUTO_DROP_WINDOW_SECS,
+                AUTO_DROP_BT_THRESHOLD_C,
+                Some(&first_crack),
+            ),
+            Some(SuddenBtDrop {
+                peak_time_secs: 540.0,
+                peak_bt_c: 208.0,
+            })
+        );
+
+        // 2. Plateau before Drop picks the most recent sample at the peak (542.0s), not 538.0s.
+        let plateau_2s = vec![
+            sample(538.0, Some(208.0)),
+            sample(540.0, Some(208.0)),
+            sample(542.0, Some(208.0)), // Door opens here
+            sample(544.0, Some(206.6)),
+            sample(546.0, Some(205.2)),
+        ];
+        assert_eq!(
+            detect_sudden_bt_drop(
+                &plateau_2s,
+                2.0,
+                AUTO_DROP_WINDOW_SECS,
+                AUTO_DROP_BT_THRESHOLD_C,
+                Some(&first_crack),
+            ),
+            Some(SuddenBtDrop {
+                peak_time_secs: 542.0,
+                peak_bt_c: 208.0,
+            })
+        );
+
+        // 3. Works at 1-second and 0.5-second polling intervals too (-0.8 °C/s = -0.4 °C per 0.5s).
+        let mut subsecond = vec![sample(500.0, Some(206.0))];
+        for k in 1..=7 {
+            subsecond.push(sample(500.0 + (k as f64) * 0.5, Some(206.0 - (k as f64) * 0.4)));
+        }
+        assert_eq!(
+            detect_sudden_bt_drop(
+                &subsecond,
+                0.5,
+                AUTO_DROP_WINDOW_SECS,
+                AUTO_DROP_BT_THRESHOLD_C,
+                Some(&first_crack),
+            ),
+            Some(SuddenBtDrop {
+                peak_time_secs: 500.0,
+                peak_bt_c: 206.0,
+            })
+        );
+
+        // 4. Between-poll 1st Crack anchor catches immediate drop after manual 1st Crack click,
+        //    while never counting temperature loss from before 1st Crack.
+        let fc_between = RoastEvent::new("1st Crack", 11.0, 205.0);
+        let immediate_after_fc = vec![
+            sample(10.0, Some(205.0)),
+            sample(12.0, Some(203.4)),
+            sample(14.0, Some(202.1)),
+        ];
+        assert_eq!(
+            detect_sudden_bt_drop(
+                &immediate_after_fc,
+                2.0,
+                AUTO_DROP_WINDOW_SECS,
+                AUTO_DROP_BT_THRESHOLD_C,
+                Some(&fc_between),
+            ),
+            Some(SuddenBtDrop {
+                peak_time_secs: 11.0,
+                peak_bt_c: 205.0,
+            })
+        );
+
+        let pre_fc_plunge_only = vec![
+            sample(2.0, Some(195.0)),
+            sample(4.0, Some(160.0)),
+            sample(6.0, Some(159.4)), // Only -0.6 °C after fc @ 4.0s (160.0 °C)
+        ];
+        let fc_at_4s = RoastEvent::new("1st Crack", 4.0, 160.0);
+        assert_eq!(
+            detect_sudden_bt_drop(
+                &pre_fc_plunge_only,
+                2.0,
+                AUTO_DROP_WINDOW_SECS,
+                AUTO_DROP_BT_THRESHOLD_C,
+                Some(&fc_at_4s),
+            ),
+            None
+        );
+
+        // 5. Dip-and-rebound does NOT bridge across a real recovery rise.
+        let dip_and_rebound = vec![
+            sample(500.0, Some(205.0)),
+            sample(502.0, Some(203.2)),
+            sample(504.0, Some(204.4)), // Rebounded +1.2 °C
+            sample(506.0, Some(203.5)), // Only -0.9 °C from 204.4 °C
+        ];
+        assert_eq!(
+            detect_sudden_bt_drop(
+                &dip_and_rebound,
+                2.0,
+                AUTO_DROP_WINDOW_SECS,
+                AUTO_DROP_BT_THRESHOLD_C,
+                Some(&first_crack),
+            ),
+            None
         );
     }
 }
