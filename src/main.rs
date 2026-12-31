@@ -42,11 +42,6 @@ actions!(
         OpenAxisConfig,
         OpenEditEvents,
         OpenPhasesConfig,
-        SetPollInterval1s,
-        SetPollInterval2s,
-        SetPollInterval3s,
-        SetPollInterval5s,
-        SetPollInterval10s,
         OpenPollingIntervalConfig,
     ]
 );
@@ -58,28 +53,8 @@ pub(crate) const EDIT_EVENTS_MENU_ITEM_LABEL: &str = "Edit Events...";
 pub(crate) const EDIT_EVENTS_DIALOG_TITLE: &str = "Edit Events";
 pub(crate) const PHASES_CONFIG_MENU_ITEM_LABEL: &str = "Phases...";
 pub(crate) const PHASES_CONFIG_DIALOG_TITLE: &str = "Phases";
-pub(crate) const POLLING_INTERVAL_MENU_LABEL: &str = "Polling Interval";
-pub(crate) const POLL_INTERVAL_1S_MENU_ITEM_LABEL: &str = "1 Second";
-pub(crate) const POLL_INTERVAL_2S_MENU_ITEM_LABEL: &str = "2 Seconds";
-pub(crate) const POLL_INTERVAL_3S_MENU_ITEM_LABEL: &str = "3 Seconds";
-pub(crate) const POLL_INTERVAL_5S_MENU_ITEM_LABEL: &str = "5 Seconds";
-pub(crate) const POLL_INTERVAL_10S_MENU_ITEM_LABEL: &str = "10 Seconds";
-pub(crate) const POLL_INTERVAL_CUSTOM_MENU_ITEM_LABEL: &str = "Custom...";
+pub(crate) const POLLING_INTERVAL_MENU_ITEM_LABEL: &str = "Polling Interval...";
 pub(crate) const POLLING_INTERVAL_DIALOG_TITLE: &str = "Polling Interval";
-
-const POLL_INTERVAL_1S: Duration = Duration::from_secs(1);
-const POLL_INTERVAL_2S: Duration = Duration::from_secs(2);
-const POLL_INTERVAL_3S: Duration = Duration::from_secs(3);
-const POLL_INTERVAL_5S: Duration = Duration::from_secs(5);
-const POLL_INTERVAL_10S: Duration = Duration::from_secs(10);
-
-const PRESET_POLL_INTERVALS: [Duration; 5] = [
-    POLL_INTERVAL_1S,
-    POLL_INTERVAL_2S,
-    POLL_INTERVAL_3S,
-    POLL_INTERVAL_5S,
-    POLL_INTERVAL_10S,
-];
 
 const ROAST_CLOCK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -122,40 +97,19 @@ pub(crate) fn parse_poll_interval_input(raw: &str) -> Result<Duration, String> {
     Ok(Duration::from_millis(millis))
 }
 
-fn build_app_menus(poll_interval: Duration) -> Vec<Menu> {
-    let is_custom = !PRESET_POLL_INTERVALS.contains(&poll_interval);
+fn build_app_menus() -> Vec<Menu> {
     vec![Menu::new(CONFIG_MENU_LABEL).items([
         MenuItem::action(AXIS_CONFIG_MENU_ITEM_LABEL, OpenAxisConfig),
         MenuItem::action(EDIT_EVENTS_MENU_ITEM_LABEL, OpenEditEvents),
         MenuItem::action(PHASES_CONFIG_MENU_ITEM_LABEL, OpenPhasesConfig),
-        MenuItem::submenu(Menu::new(POLLING_INTERVAL_MENU_LABEL).items([
-            MenuItem::action(POLL_INTERVAL_1S_MENU_ITEM_LABEL, SetPollInterval1s)
-                .checked(poll_interval == POLL_INTERVAL_1S),
-            MenuItem::action(POLL_INTERVAL_2S_MENU_ITEM_LABEL, SetPollInterval2s)
-                .checked(poll_interval == POLL_INTERVAL_2S),
-            MenuItem::action(POLL_INTERVAL_3S_MENU_ITEM_LABEL, SetPollInterval3s)
-                .checked(poll_interval == POLL_INTERVAL_3S),
-            MenuItem::action(POLL_INTERVAL_5S_MENU_ITEM_LABEL, SetPollInterval5s)
-                .checked(poll_interval == POLL_INTERVAL_5S),
-            MenuItem::action(POLL_INTERVAL_10S_MENU_ITEM_LABEL, SetPollInterval10s)
-                .checked(poll_interval == POLL_INTERVAL_10S),
-            MenuItem::separator(),
-            MenuItem::action(
-                POLL_INTERVAL_CUSTOM_MENU_ITEM_LABEL,
-                OpenPollingIntervalConfig,
-            )
-            .checked(is_custom),
-        ])),
+        MenuItem::action(POLLING_INTERVAL_MENU_ITEM_LABEL, OpenPollingIntervalConfig),
     ])]
 }
 
-fn configure_app_menus(poll_interval: Duration, cx: &mut App) {
-    let owned: Vec<OwnedMenu> = build_app_menus(poll_interval)
-        .into_iter()
-        .map(Menu::owned)
-        .collect();
+fn configure_app_menus(cx: &mut App) {
+    let owned: Vec<OwnedMenu> = build_app_menus().into_iter().map(Menu::owned).collect();
     GlobalState::global_mut(cx).set_app_menus(owned);
-    cx.set_menus(build_app_menus(poll_interval));
+    cx.set_menus(build_app_menus());
 }
 
 /// Returns the consistent theme accent color for a thermocouple channel across cards and chart.
@@ -1336,8 +1290,7 @@ impl Emberwake {
     }
 
     fn with_source(source: Box<dyn TemperatureSource>, cx: &mut Context<Self>) -> Self {
-        let poll_interval = POLL_INTERVAL;
-        configure_app_menus(poll_interval, cx);
+        configure_app_menus(cx);
         let focus_handle = cx.focus_handle();
         let menu_bar = AppMenuBar::new(cx);
         Self {
@@ -1345,7 +1298,7 @@ impl Emberwake {
             menu_bar,
             axis_config: ChartAxisConfig::default(),
             phases_config: PhasesConfig::default(),
-            poll_interval,
+            poll_interval: POLL_INTERVAL,
             state: AppState::Idle,
             poll_session_id: 0,
             roast_session_id: 0,
@@ -1404,10 +1357,6 @@ impl Emberwake {
             return;
         }
         self.poll_interval = poll_interval;
-        configure_app_menus(poll_interval, cx);
-        self.menu_bar.update(cx, |bar, cx| {
-            bar.reload(cx);
-        });
 
         println!(
             "Polling interval updated: {}s",
@@ -1708,51 +1657,6 @@ impl Emberwake {
         cx: &mut Context<Self>,
     ) {
         self.open_axis_config_dialog(window, cx);
-    }
-
-    fn on_set_poll_interval_1s(
-        &mut self,
-        _: &SetPollInterval1s,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_poll_interval(POLL_INTERVAL_1S, cx);
-    }
-
-    fn on_set_poll_interval_2s(
-        &mut self,
-        _: &SetPollInterval2s,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_poll_interval(POLL_INTERVAL_2S, cx);
-    }
-
-    fn on_set_poll_interval_3s(
-        &mut self,
-        _: &SetPollInterval3s,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_poll_interval(POLL_INTERVAL_3S, cx);
-    }
-
-    fn on_set_poll_interval_5s(
-        &mut self,
-        _: &SetPollInterval5s,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_poll_interval(POLL_INTERVAL_5S, cx);
-    }
-
-    fn on_set_poll_interval_10s(
-        &mut self,
-        _: &SetPollInterval10s,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_poll_interval(POLL_INTERVAL_10S, cx);
     }
 
     fn on_open_polling_interval_config(
@@ -2994,7 +2898,7 @@ impl Emberwake {
         let interval_str = format_poll_interval_duration(self.poll_interval);
         let subtitle = match self.state {
             AppState::Idle => {
-                let unit = if self.poll_interval == POLL_INTERVAL_1S {
+                let unit = if self.poll_interval == Duration::from_secs(1) {
                     "second"
                 } else {
                     "seconds"
@@ -3166,11 +3070,6 @@ impl Render for Emberwake {
             .on_action(cx.listener(Self::on_open_axis_config))
             .on_action(cx.listener(Self::on_open_edit_events))
             .on_action(cx.listener(Self::on_open_phases_config))
-            .on_action(cx.listener(Self::on_set_poll_interval_1s))
-            .on_action(cx.listener(Self::on_set_poll_interval_2s))
-            .on_action(cx.listener(Self::on_set_poll_interval_3s))
-            .on_action(cx.listener(Self::on_set_poll_interval_5s))
-            .on_action(cx.listener(Self::on_set_poll_interval_10s))
             .on_action(cx.listener(Self::on_open_polling_interval_config))
             .size_full()
             .bg(cx.theme().background)
@@ -3226,11 +3125,8 @@ mod tests {
     use super::{
         AXIS_CONFIG_DIALOG_TITLE, AXIS_CONFIG_MENU_ITEM_LABEL, AppState, CONFIG_MENU_LABEL,
         EDIT_EVENTS_DIALOG_TITLE, EDIT_EVENTS_MENU_ITEM_LABEL, Emberwake,
-        PHASES_CONFIG_DIALOG_TITLE, PHASES_CONFIG_MENU_ITEM_LABEL, POLL_INTERVAL_1S_MENU_ITEM_LABEL,
-        POLL_INTERVAL_2S_MENU_ITEM_LABEL, POLL_INTERVAL_3S_MENU_ITEM_LABEL,
-        POLL_INTERVAL_5S_MENU_ITEM_LABEL, POLL_INTERVAL_10S_MENU_ITEM_LABEL,
-        POLL_INTERVAL_CUSTOM_MENU_ITEM_LABEL, POLLING_INTERVAL_DIALOG_TITLE,
-        POLLING_INTERVAL_MENU_LABEL, format_channel_subtitle, format_poll_interval_duration,
+        PHASES_CONFIG_DIALOG_TITLE, PHASES_CONFIG_MENU_ITEM_LABEL, POLLING_INTERVAL_DIALOG_TITLE,
+        POLLING_INTERVAL_MENU_ITEM_LABEL, format_channel_subtitle, format_poll_interval_duration,
         format_temperature, parse_poll_interval_input,
     };
     use crate::chart::{
@@ -6349,7 +6245,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn polling_interval_menu_items_and_custom_dialog_update_live_polling_and_default_to_2s(
+    fn polling_interval_menu_item_opens_dialog_directly_and_updates_live_polling_from_2s_default(
         cx: &mut TestAppContext,
     ) {
         let reads = Arc::new(AtomicUsize::new(0));
@@ -6361,103 +6257,59 @@ mod tests {
 
         let (handle, view) = mount_test_window(cx, size(px(1080.), px(720.)), Box::new(scripted));
 
-        // 1. Default polling interval is 2 seconds ("2 Seconds" checked in Config -> Polling Interval).
+        // 1. Default polling interval is 2 seconds, and clicking Config -> Polling Interval...
+        //    opens the Polling Interval dialog directly (no preset or Custom... submenu items).
         view.read_with(cx, |app, _| {
             assert_eq!(app.poll_interval, Duration::from_secs(2));
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
+            assert!(!window.has_active_dialog(cx));
             assert_eq!(
                 window.find("roast-subtitle").value(),
                 Some("Click On to connect to COM3 and poll ET, BT, and Inlet every 2 seconds")
             );
 
             window.within("menu-bar").click("menu", cx);
-            let submenu_item = window.find_by_label(POLLING_INTERVAL_MENU_LABEL);
-            assert!(submenu_item.visible());
-            assert_eq!(submenu_item.role(), Some(Role::MenuItem));
+            let menu_item = window.find_by_label(POLLING_INTERVAL_MENU_ITEM_LABEL);
+            assert!(menu_item.visible());
+            assert_eq!(menu_item.role(), Some(Role::MenuItem));
 
-            window.hover(3usize, cx);
-            window.render_frame(cx);
+            for removed_label in [
+                "1 Second",
+                "2 Seconds",
+                "3 Seconds",
+                "5 Seconds",
+                "10 Seconds",
+                "Custom...",
+            ] {
+                assert!(window.try_find_by_label(removed_label).is_none());
+            }
+            assert!(window.try_find("submenu").is_none());
 
-            assert_eq!(
-                window
-                    .within("submenu")
-                    .find_by_label(POLL_INTERVAL_1S_MENU_ITEM_LABEL)
-                    .checked(),
-                None
-            );
-            assert_eq!(
-                window
-                    .within("submenu")
-                    .find_by_label(POLL_INTERVAL_2S_MENU_ITEM_LABEL)
-                    .checked(),
-                Some(true)
-            );
-            assert_eq!(
-                window
-                    .within("submenu")
-                    .find_by_label(POLL_INTERVAL_3S_MENU_ITEM_LABEL)
-                    .checked(),
-                None
-            );
-            assert_eq!(
-                window
-                    .within("submenu")
-                    .find_by_label(POLL_INTERVAL_5S_MENU_ITEM_LABEL)
-                    .checked(),
-                None
-            );
-            assert_eq!(
-                window
-                    .within("submenu")
-                    .find_by_label(POLL_INTERVAL_10S_MENU_ITEM_LABEL)
-                    .checked(),
-                None
-            );
-            assert_eq!(
-                window
-                    .within("submenu")
-                    .find_by_label(POLL_INTERVAL_CUSTOM_MENU_ITEM_LABEL)
-                    .checked(),
-                None
-            );
-
-            // 2. Select preset menu item "5 Seconds".
-            window.within("submenu").click(3usize, cx);
+            window.click(3usize, cx);
         })
         .unwrap();
         cx.run_until_parked();
 
-        view.read_with(cx, |app, _| {
-            assert_eq!(app.poll_interval, Duration::from_secs(5));
-        });
+        // 2. Dialog pops up directly pre-filled with "2"; set to "1" and Apply.
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            let dialog = window.find_by_label(POLLING_INTERVAL_DIALOG_TITLE);
+            assert_eq!(dialog.role(), Some(Role::Dialog));
+            assert!(window.find("polling-interval-panel").visible());
             assert_eq!(
-                window.find("roast-subtitle").value(),
-                Some("Click On to connect to COM3 and poll ET, BT, and Inlet every 5 seconds")
+                window
+                    .within("polling-interval-field")
+                    .find("input-state")
+                    .value(),
+                Some("2")
             );
 
-            // Re-open submenu -> "5 Seconds" is now checked, "2 Seconds" unchecked; select "1 Second".
-            window.within("menu-bar").click("menu", cx);
-            window.hover(3usize, cx);
-            window.render_frame(cx);
-            assert_eq!(
-                window
-                    .within("submenu")
-                    .find_by_label(POLL_INTERVAL_2S_MENU_ITEM_LABEL)
-                    .checked(),
-                None
-            );
-            assert_eq!(
-                window
-                    .within("submenu")
-                    .find_by_label(POLL_INTERVAL_5S_MENU_ITEM_LABEL)
-                    .checked(),
-                Some(true)
-            );
-            window.within("submenu").click(0usize, cx);
+            replace_field_text(window, "polling-interval-field", "1", cx);
+            window.click("polling-interval-apply", cx);
+            assert!(!window.has_active_dialog(cx));
         })
         .unwrap();
         cx.run_until_parked();
@@ -6489,12 +6341,10 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(reads.load(Ordering::SeqCst), 3); // Sample #2 @ 1.0s
 
-        // 4. While actively recording at t = 1.0s, open Config -> Polling Interval -> Custom...
+        // 4. While actively recording at t = 1.0s, click Config -> Polling Interval... to open dialog directly.
         cx.update_window(handle.into(), |_, window, cx| {
             window.within("menu-bar").click("menu", cx);
-            window.hover(3usize, cx);
-            window.render_frame(cx);
-            window.within("submenu").click(6usize, cx);
+            window.click(3usize, cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -6502,9 +6352,6 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.has_active_dialog(cx));
-            let dialog = window.find_by_label(POLLING_INTERVAL_DIALOG_TITLE);
-            assert_eq!(dialog.role(), Some(Role::Dialog));
-            assert!(window.find("polling-interval-panel").visible());
             assert_eq!(
                 window
                     .within("polling-interval-field")
@@ -6522,7 +6369,7 @@ mod tests {
                 Some("Polling interval must be between 0.5 and 60 seconds.")
             );
 
-            // Apply custom 1.5s interval while recording.
+            // Apply 1.5s interval while recording.
             replace_field_text(window, "polling-interval-field", "1.5", cx);
             assert!(window.try_find("polling-interval-error").is_none());
             window.click("polling-interval-apply", cx);
@@ -6562,26 +6409,10 @@ mod tests {
             assert_eq!(times, vec![0.0, 1.0, 2.5, 4.0]);
         });
 
-        // 5. Verify "Custom..." is checked in the submenu, then open Custom... -> Reset Defaults -> Apply restores 2s.
+        // 5. Re-open Config -> Polling Interval..., Reset Defaults -> Apply restores 2s.
         cx.update_window(handle.into(), |_, window, cx| {
             window.within("menu-bar").click("menu", cx);
-            window.hover(3usize, cx);
-            window.render_frame(cx);
-            assert_eq!(
-                window
-                    .within("submenu")
-                    .find_by_label(POLL_INTERVAL_CUSTOM_MENU_ITEM_LABEL)
-                    .checked(),
-                Some(true)
-            );
-            assert_eq!(
-                window
-                    .within("submenu")
-                    .find_by_label(POLL_INTERVAL_2S_MENU_ITEM_LABEL)
-                    .checked(),
-                None
-            );
-            window.within("submenu").click(6usize, cx);
+            window.click(3usize, cx);
         })
         .unwrap();
         cx.run_until_parked();
